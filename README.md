@@ -43,6 +43,7 @@ automatically reminds you before — and when — a subscription ends.
 
 **Data**
 - `/export` (CSV) · `/backup` (JSON, includes products) · `/syncsheets` (see Google Sheets below)
+- `/expense`, `/expenses`, `/editexpense`, `/delexpense`, `/recurring`, `/month` — expenses and month-end net profit (see *Expenses and month-end profit*)
 - `/newtrial`, `/trials`, `/deltrial` — free trials (see *Free trials*) · `/compensate`, `/compensations` — add days after an outage (see *Outage compensation*) · `/health`, `/testalert` — alerts (see *Alerts when something breaks*)
 - `/syncusernames` — re-check every saved Telegram ID right now and update any changed usernames (see *Customers' Telegram* below)
 - `/editsale <id>` / `/editsub <id>` (or `/edit sale <id>` / `/edit sub <id>`) — open an entry and change **any field** (item, customer, Telegram username, date, prices, discount, payment method, amount paid, seller, supplier; for subscriptions also phone, start and end date). Tap a field, send the new value, repeat, then tap Done. Profit, gross price and the paid/due amount are recalculated automatically.
@@ -169,6 +170,21 @@ cp .env.example .env   # then edit BOT_TOKEN and DATABASE_URL
 nohup python main.py &
 ```
 
+## Expenses and month-end profit (owner only)
+
+Log what you spend, and at month-end see how much profit you actually kept.
+
+- **`/expense`** — amount → category (tap one, or type your own, e.g. *Packaging*) → optional note → date (Today / Yesterday / type a past date) → **repeat every month?** → review → save. A repeat of the same amount + category + date is flagged as a likely duplicate first.
+- **Every month automatically:** choose *Every month* for rent, salaries, tool subscriptions… and the bot adds it on the same day each month (on the last day in shorter months; if the bot was down that day it catches up). **`/recurring`** lists them with a 🛑 Stop button — past months stay as they are.
+- **`/month`** — the report. Also `/month last`, `/month 2026-10`, `/month oct`, or `/monthly 2026-10`. It shows revenue, cost of what you sold, **gross profit**, expenses by category, the cost of free trials, and the bottom line — **NET PROFIT (what you keep)** or a **NET LOSS** — plus how it compares with the month before, and how much was actually collected vs. still owed. ⬅️ / ➡️ buttons flip between months.
+- **Automatic:** on the 1st of every month you get *last month's result* without asking (once — and if the bot was down that day, the next day). The morning summary adds a **"This month so far"** line (revenue, expenses, net). `/monthly` shows net profit per month.
+- **`/expenses [month]`** lists a month's expenses with a 🗑 delete button (asks first); **`/editexpense <id>`** changes the amount, category, note or date; `/delexpense <id>` deletes directly.
+- Included in `/export` (expenses CSV) and `/backup`.
+
+**How the numbers are worked out:** *gross profit* is exactly what `/stats` and `/monthly` already showed (sales counted on their sale date, subscriptions on their start date; renewals count in the month they're renewed). **Net profit = gross profit − that month's expenses − what free trials cost you.** Expenses count in the month of their *date*.
+
+**Owner only:** all of this — including the expense lines in `/summary` and `/monthly` — is hidden from staff, because expenses include things like salaries. `FINANCE_HOUR`/`FINANCE_MINUTE` (default 07:30) set when recurring expenses are added and the monthly report is sent; `-1` turns that job off.
+
 ## Free trials
 
 For customers who try before they pay.
@@ -229,20 +245,19 @@ Everything is optional — tap **Skip** at any step. If the customer has bought 
 
 The platform and contact show on the review screen, in `/dues`, `/expiring`, `/customer`, the CSV exports and the Google Sheet. Reminders show the button for the platform they bought from **first**, then any other contact you have for them. Fix or add anything later with `/editsale` / `/editsub` — choosing a platform there jumps straight to the matching contact field. Entries logged before this feature simply have no platform until you set one.
 
-## Customers' Telegram (numeric ID → username kept up to date)
+## Customers' Telegram (@username ⇄ numeric ID, kept up to date)
 
-A Telegram *username* can change; the numeric *ID* never does. So when logging a sale or subscription, give the customer's **numeric ID** and the bot looks up the username itself and keeps it current:
+Give the bot **either** the customer's @username **or** their numeric ID — it finds the other one and keeps the username current if they ever change it.
 
-1. The customer opens your bot, presses **Start**, and sends `/myid` — the bot replies with their ID. They send that number to you.
-2. In `/newsale` / `/newsub` (or `/editsale` / `/editsub` → Telegram), send the ID. The bot fetches the username right away (`✅ Found them: @alice`).
-3. **Every day** (at `TG_SYNC_HOUR`, default 3 AM) the bot re-checks every saved ID. If someone changed or removed their username, every entry of theirs is updated and you get a short message. Run `/syncusernames` to do the check immediately.
-4. Renewal reminders and `/expiring` get a **✈️ Message on Telegram** button using the current username.
-
-**Good to know**
-- Telegram only lets a bot look a person up **after they have pressed Start on your bot**. Until then the ID is saved, the username stays empty, and the daily check fills it in as soon as they've started the bot.
-- If someone has no public username, the ID is kept and the Telegram button is hidden until they set one.
+- In `/newsale` / `/newsub` / `/newtrial` (or `/editsale` / `/editsub` → Telegram) send `@alice` **or** `123456789`. The bot answers right away: `✅ Found them: ID 123456789 (@alice)` or `✅ Found them: @alice`.
+- **How it knows:** Telegram only reveals who someone is when *they* contact the bot. So the bot remembers the ID + username of everyone who opens it (presses **Start** or sends any message). That memory is what turns a username into an ID and back. For a username it has never seen, it also asks Telegram directly.
+- **Not found yet?** The contact is saved as you typed it, you're told to ask the customer to open the bot (the message includes the bot's link) and press Start — and **the missing half is filled in automatically the moment they do**. You get one short message when that happens. A customer can also send `/myid` to get their numeric ID.
+- **Changes are caught instantly**, not just daily: if a customer changes or removes their username and then messages the bot, every one of their entries is updated and you're told (`@old → @new`). Changing only capital letters is updated silently.
+- **Every day** (at `TG_SYNC_HOUR`, default 3 AM) the bot also re-checks every saved ID, and tries again for usernames still waiting for an ID. `/syncusernames` does the same check on demand and says how many IDs it found / usernames it updated / contacts it can't see yet.
 - Adding an ID to one entry also links the customer's other entries (matched by name) that have no ID yet.
-- You can still just type an `@username` instead of an ID — it works, but it can't be refreshed automatically.
+- Reminders and `/expiring` get a **✈️ Message on Telegram** button using the current username. If someone has no public username, the ID is kept and the button is hidden until they set one.
+
+**What the bot remembers about people who message it:** their numeric Telegram ID, current username and first name (table `tg_seen`) — nothing else, and never message contents. It's used only for the matching above.
 
 ## Google Sheets sync (optional)
 
@@ -288,3 +303,7 @@ Tabs created: **Sales**, **Subscriptions** (with Seller, Supplier, Amount Paid a
 - Reminder time uses the **server's** local time zone, not yours — set `REMINDER_HOUR` accordingly, or set the `TZ` environment variable on your host (e.g. `TZ=Asia/Kolkata`).
 - To edit/delete a logged sale or subscription directly at the database level (bypassing `/editsale` etc.), connect with `psql "$DATABASE_URL"` or a GUI tool like TablePlus/pgAdmin.
 - `/backup` gives you an application-level JSON export. For database-level backups/point-in-time recovery, check what your Postgres host offers — Neon, Supabase, and Railway all include automated backups on their free/paid tiers.
+
+## Tests
+
+`tests/` runs the real bot code against a throw-away embedded PostgreSQL with Telegram faked — see `tests/README.md`. Run `python -m tests.run_all` before deploying.
