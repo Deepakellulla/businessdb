@@ -11,7 +11,7 @@ over from an earlier step is ignored instead of corrupting the current one.
 import logging
 import math
 from dataclasses import dataclass, replace
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from typing import Callable, Optional
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
@@ -85,6 +85,7 @@ class Flow:
     async_save: Optional[Callable] = None     # async (update, context, d) -> message or (message, keyboard); used instead of save
     dup_check: Optional[Callable] = None      # (update, d) -> warning text if this looks like a duplicate, else None
     confirm_label: str = "✅ Confirm & Save"
+    owner_message: str = "Only the owner can manage the product list."
 
 
 # ============================================================ validation helpers
@@ -294,33 +295,43 @@ def s_tg() -> Step:
         d["tg_username"] = value["tg_username"] if value else None
 
     async def after(update, context, d):
-        """Right after the answer: if we have an ID, fetch the username now and say how it went."""
-        if not d.get("tg_id"):
+        """Right after the answer: given an ID, find the username; given a @username, find the ID."""
+        typed_id = bool(d.get("tg_id"))
+        if not (typed_id or d.get("tg_username")):
             return
-        status, username = await tgsync.lookup(context.bot, d["tg_id"])
-        if status == tgsync.OK:
-            d["tg_username"] = username
-            if username:
-                await reply_to(update, f"✅ Found them: <b>@{esc(username)}</b> — I'll keep it updated if they change it.")
-            else:
+        res = await tgsync.resolve_contact(context.bot, d.get("tg_id"), None if typed_id else d["tg_username"])
+        bot_name = context.bot.username
+        start_link = f"https://t.me/{bot_name}" if bot_name else "this bot"
+        if res["status"] == tgsync.OK:
+            d["tg_id"], d["tg_username"] = res["tg_id"], res["tg_username"]
+            if typed_id and res["tg_username"]:
+                await reply_to(update, f"✅ Found them: <b>@{esc(res['tg_username'])}</b> — I'll keep it updated if they change it.")
+            elif typed_id:
                 await reply_to(update, "ℹ️ Found them, but they don't have a public username set. "
                                        "I've saved their ID and will pick the username up if they add one.")
-        elif status == tgsync.UNREACHABLE:
-            bot_name = context.bot.username
-            link = f"\nAsk them to open https://t.me/{bot_name} and press <b>Start</b> once." if bot_name else \
-                "\nAsk them to open this bot and press <b>Start</b> once."
-            await reply_to(update, f"ℹ️ Saved ID <code>{d['tg_id']}</code>, but I can't see this person on Telegram yet.{link}\n"
-                                   "Their username is filled in automatically by the daily check after that.")
+            else:
+                await reply_to(update, f"✅ Found them: ID <code>{res['tg_id']}</code> (@{esc(res['tg_username'])}) — saved. "
+                                       "I'll keep the username updated automatically if they change it.")
+        elif res["status"] == tgsync.UNREACHABLE:
+            if typed_id:
+                await reply_to(update, f"ℹ️ Saved ID <code>{d['tg_id']}</code>, but I can't see this person on Telegram yet.\n"
+                                       f"Ask them to open {start_link} and press <b>Start</b> once.\n"
+                                       "Their username is filled in automatically after that.")
+            else:
+                await reply_to(update, f"ℹ️ Saved @{esc(d['tg_username'])}, but I can't see their numeric ID yet.\n"
+                                       f"Ask them to open {start_link} and press <b>Start</b> once — I'll fill the ID in "
+                                       "automatically, and keep the username updated if they change it.")
         else:
-            await reply_to(update, "⚠️ Couldn't reach Telegram just now. The ID is saved and I'll look the "
-                                   "username up again in the daily check.")
+            await reply_to(update, "⚠️ Couldn't reach Telegram just now. It's saved, and I'll fill in the missing "
+                                   "ID/username in the daily check.")
 
     return Step(
         "tg",
         lambda d: "✈️ Customer's Telegram — optional.\n"
-                  "Best: send their <b>numeric ID</b> (they get it by sending /myid to this bot). I'll fetch their "
-                  "username and keep it updated if they change it.\n"
-                  "Or just send their @username. Tap Skip to leave it out.",
+                  "Send their <b>@username</b> or their <b>numeric ID</b> (they get it by sending /myid to this bot) — "
+                  "I'll find the other one myself and keep the username updated if they change it. "
+                  "(That works once they've opened this bot and pressed Start.)\n"
+                  "Tap Skip to leave it out.",
         parse=parse,
         buttons=buttons,
         pick=pick,
@@ -933,6 +944,125 @@ async def _async_save_comp(update: Update, context: ContextTypes.DEFAULT_TYPE, d
     )
 
 
+# ============================================================ expenses
+
+def s_exp_amount() -> Step:
+    return Step(
+        "exp_amount",
+        lambda d: "💸 How much was the expense?",
+        parse=lambda t, d: _num(t, what="the amount", strictly_positive=True),
+    )
+
+
+def s_exp_category() -> Step:
+    defaults = ("Ads", "Tools", "Salary", "Rent", "Internet", "Other")
+
+    def known():
+        names = db.expense_categories(6)
+        for name in defaults:
+            if len(names) >= 6:
+                break
+            if name.lower() not in [n.lower() for n in names]:
+                names.append(name)
+        return names
+
+    def buttons(d):
+        names = _opts(d, "exp_category", known())
+        return _chunk([(n[:22], f"c{i}") for i, n in enumerate(names)])
+
+    def parse(text, d):
+        name = _name(text, "category", 40)
+        for existing in db.expense_categories(100):   # keep one spelling per category so reports group properly
+            if existing.lower() == name.lower():
+                return existing
+        return name
+
+    return Step(
+        "exp_category",
+        lambda d: "🏷 What kind of expense? Tap one, or type your own (e.g. Packaging).",
+        parse=parse, buttons=buttons,
+        pick=lambda token, d: d["_opts"]["exp_category"][int(token[1:])],
+    )
+
+
+def s_exp_note() -> Step:
+    return Step(
+        "exp_note",
+        lambda d: "📝 What was it for? (optional — e.g. “Instagram ads, Nov”) — or tap Skip.",
+        parse=lambda t, d: _name(t, "note", 100),
+        buttons=lambda d: [[("⏭ Skip", "skip")]],
+        pick=lambda token, d: None,
+    )
+
+
+def s_exp_date() -> Step:
+    def parse(text, d):
+        parsed = parse_date_input(text)
+        if parsed is None:
+            raise ValueError("Couldn't read that date. Try 2026-06-15 or 15-06-2026, or tap Today.")
+        if parsed > date.today():
+            raise ValueError("That date is in the future — send today's date or an earlier one.")
+        return parsed
+
+    return Step(
+        "exp_date",
+        lambda d: "📅 When was it? Tap a button, or type a date to backfill — it counts toward that month's profit.",
+        parse=parse,
+        buttons=lambda d: [[("📅 Today", "today"), ("Yesterday", "yesterday")]],
+        pick=lambda token, d: date.today() if token == "today" else date.today() - timedelta(days=1),
+    )
+
+
+def s_exp_repeat() -> Step:
+    return Step(
+        "exp_repeat",
+        lambda d: "🔁 Does this repeat every month (rent, salary, a tool subscription…)? "
+                  "I'll then add it automatically each month.",
+        buttons=lambda d: [[("Just this once", "once")], [("🔁 Every month", "monthly")]],
+        pick=lambda token, d: token == "monthly",
+    )
+
+
+def _exp_summary(d: dict) -> str:
+    lines = ["🔎 <b>Review Expense</b>", "",
+             f"💸 Amount: <b>{money(d['exp_amount'])}</b>",
+             f"🏷 Category: {esc(d['exp_category'])}"]
+    if d.get("exp_note"):
+        lines.append(f"📝 Note: {esc(d['exp_note'])}")
+    lines.append(f"📅 Date: {d['exp_date'].isoformat()}")
+    lines.append(f"🔁 Repeats: <b>every month on day {d['exp_date'].day}</b>" if d.get("exp_repeat") else "🔁 Repeats: just this once")
+    return "\n".join(lines)
+
+
+def _dup_expense(update: Update, d: dict) -> Optional[str]:
+    rows = db.find_duplicate_expenses(d["exp_amount"], d["exp_category"], d["exp_date"].isoformat(), d.get("exp_note"))
+    if not rows:
+        return None
+    lines = ["⚠️ <b>This looks like a duplicate</b>", "",
+             f"You're about to save: <b>{esc(d['exp_category'])}</b> {money(d['exp_amount'])} on {d['exp_date'].isoformat()}",
+             "", "Already saved:"]
+    for r in rows:
+        when = _ago(r.get("created_at"))
+        lines.append(f"• #{r['id']} · {esc(r['category'])} · {money(r['amount'])} · {r['expense_date']}"
+                     + (f" · logged {when}" if when else ""))
+    lines += ["", "Save it anyway, or go back?"]
+    return "\n".join(lines)
+
+
+def _save_expense(update: Update, d: dict) -> str:
+    amount, category, note, day = d["exp_amount"], d["exp_category"], d.get("exp_note"), d["exp_date"]
+    by = display_name(update)
+    recurring_id = None
+    if d.get("exp_repeat"):
+        recurring_id = db.add_recurring(amount, category, note, day.day, day.strftime("%Y-%m"), by)
+    expense_id = db.add_expense(amount, category, note, day, by, recurring_id)
+    msg = f"✅ <b>Expense #{expense_id} saved</b> — {money(amount)} ({esc(category)}, {day.isoformat()})."
+    if recurring_id:
+        msg += (f"\n🔁 It repeats on day {day.day} of every month and will be added for you"
+                + (" (on the last day of shorter months)" if day.day > 28 else "") + ". Stop it any time with /recurring.")
+    return msg + "\n\nSee where you stand: /month"
+
+
 # ============================================================ flow definitions
 
 def _pkind_step() -> Step:
@@ -970,6 +1100,12 @@ FLOWS = {
          replace(s_phone(), when=_on("WhatsApp")), replace(s_tg(), when=_on("Telegram")),
          replace(s_ig(), when=_on("Instagram")), s_item("sub"), s_seller(), s_trial_days(), s_trial_cost()],
         _trial_summary, _save_trial, dup_check=_dup_trial,
+    ),
+    "expense": Flow(
+        "expense", "Expense", "💸",
+        [s_exp_amount(), s_exp_category(), s_exp_note(), s_exp_date(), s_exp_repeat()],
+        _exp_summary, _save_expense, owner_only=True, dup_check=_dup_expense,
+        owner_message="💸 Expenses can only be added by the owner (they include things like salaries).",
     ),
     "comp": Flow(
         "comp", "Outage Compensation", "🛠",
@@ -1064,7 +1200,7 @@ def _make_start(kind: str):
             owner = db.get_owner_chat_id()
             if owner is None or update.effective_user.id != int(owner):
                 await ack(update, "Owner only", alert=True)
-                await reply_to(update, "Only the owner can manage the product list.")
+                await reply_to(update, flow.owner_message)
                 return ConversationHandler.END
         await ack(update)
         return await _begin(update, context, flow)
@@ -1075,6 +1211,7 @@ start_sale = _make_start("sale")
 start_sub = _make_start("sub")
 start_product = _make_start("prod")
 start_trial = _make_start("trial")
+start_expense = _make_start("expense")
 
 
 async def start_comp(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1275,6 +1412,8 @@ def build_conversation() -> ConversationHandler:
             CommandHandler("newsub", start_sub),
             CommandHandler("addproduct", start_product),
             CommandHandler("newtrial", start_trial),
+            CommandHandler("expense", start_expense),
+            CommandHandler("addexpense", start_expense),
             CommandHandler("compensate", start_comp),
             CallbackQueryHandler(start_convert, pattern=r"^tr:conv:\d+$"),
             CallbackQueryHandler(start_sale, pattern="^menu:newsale$"),
