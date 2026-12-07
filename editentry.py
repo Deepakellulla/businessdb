@@ -8,7 +8,7 @@ entry is updated and shown again, so several fields can be fixed in one go. Tap 
 """
 import logging
 import math
-from datetime import timedelta
+from datetime import date, timedelta
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, ReplyKeyboardRemove, Update
 from telegram.ext import (
@@ -23,7 +23,7 @@ from telegram.ext import (
 import db
 import tgsync
 from helpers import (
-    LIFETIME_DAYS, ack, esc, money, normalize_ig_username, normalize_phone, normalize_platform,
+    LIFETIME_DAYS, ack, esc, is_owner, money, normalize_ig_username, normalize_phone, normalize_platform,
     parse_date_input, parse_tg_contact, reply_to, require_auth, resync_sheets_in_background,
 )
 
@@ -36,6 +36,12 @@ STATE_KEY = "ed"  # everything this module stores in user_data lives under this 
 
 # (column, button label, value type)
 FIELDS = {
+    "expense": [
+        ("amount", "Amount", "money"),
+        ("category", "Category", "text"),
+        ("note", "Note", "text_opt"),
+        ("expense_date", "Date", "date"),
+    ],
     "sale": [
         ("item", "Item", "text"),
         ("customer", "Customer", "text_opt"),
@@ -70,7 +76,7 @@ FIELDS = {
         ("supplier", "Supplier", "text_opt"),
     ],
 }
-KIND_NAME = {"sale": "sale", "sub": "subscription"}
+KIND_NAME = {"sale": "sale", "sub": "subscription", "expense": "expense"}
 PAYMENT_PRESETS = {"cash": "Cash", "upi": "UPI", "card": "Card"}
 PLATFORM_TOKENS = {"wa": "WhatsApp", "tg": "Telegram", "ig": "Instagram"}
 USAGE = (
@@ -96,6 +102,15 @@ def _show(value) -> str:
 
 
 def _summary(kind: str, row) -> str:
+    if kind == "expense":
+        return "\n".join([
+            f"✏️ <b>Editing expense #{row['id']}</b>", "",
+            f"<b>Amount:</b> {money(row['amount'])}",
+            f"<b>Category:</b> {_show(row['category'])}",
+            f"<b>Note:</b> {_show(row.get('note'))}",
+            f"<b>Date:</b> {_show(row['expense_date'])}" + ("   🔁 added automatically each month" if row.get("recurring_id") else ""),
+            "", "Tap the field you want to change:",
+        ])
     sold = row["sold_price"] or 0
     paid = row["amount_paid"] if row["amount_paid"] is not None else sold
     due = max(sold - paid, 0)
@@ -209,11 +224,28 @@ async def editsub_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     return await _begin(update, context, "sub", context.args[0])
 
 
+async def editexpense_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await require_auth(update):
+        return ConversationHandler.END
+    if not is_owner(update):
+        await reply_to(update, "💸 Expenses can only be edited by the owner (they include things like salaries).")
+        return ConversationHandler.END
+    if not context.args:
+        await reply_to(update, "Usage: <code>/editexpense &lt;id&gt;</code>  (see IDs via /expenses)")
+        return ConversationHandler.END
+    return await _begin(update, context, "expense", context.args[0])
+
+
 async def edit_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """/edit sale 12  or  /edit sub 5  (plain /edit explains how)."""
+    """/edit sale 12, /edit sub 5 or /edit expense 3  (plain /edit explains how)."""
     if not await require_auth(update):
         return ConversationHandler.END
     args = [a.lower() for a in (context.args or [])]
+    if len(args) >= 2 and args[0] in ("expense", "expenses"):
+        if not is_owner(update):
+            await reply_to(update, "💸 Expenses can only be edited by the owner (they include things like salaries).")
+            return ConversationHandler.END
+        return await _begin(update, context, "expense", args[1])
     if len(args) >= 2 and args[0] in ("sale", "sales", "sub", "subs", "subscription"):
         kind = "sale" if args[0].startswith("sale") else "sub"
         return await _begin(update, context, kind, args[1])
@@ -252,8 +284,8 @@ def _prompt_for(kind: str, column: str, row) -> tuple:
         rows.append([InlineKeyboardButton("🌐 Other (type it)", callback_data="ed:v:other"),
                      InlineKeyboardButton("🗑 Clear", callback_data="ed:clear")])
     elif vtype == "tgname":
-        text += ("Send their <b>numeric Telegram ID</b> (best: I fetch the username and keep it updated; "
-                 "they get it by sending /myid to this bot), or just their @username.\n"
+        text += ("Send their <b>@username</b> or <b>numeric Telegram ID</b> (they get it by sending /myid to this "
+                 "bot) — I'll find the other one and keep the username updated.\n"
                  "Tap Clear to remove it:")
         rows.append([InlineKeyboardButton("🗑 Clear", callback_data="ed:clear")])
     elif vtype == "money":
@@ -416,7 +448,10 @@ def _parse_value(kind: str, column: str, vtype: str, text: str, row) -> object:
     if vtype == "payment":
         return _parse_text(text, "payment method", maxlen=40)
     if vtype == "money":
-        return _parse_money(text)
+        value = _parse_money(text)
+        if kind == "expense" and value <= 0:
+            raise ValueError("The amount must be more than 0.")
+        return value
     if vtype == "paid":
         value = _parse_money(text)
         if value > (row["sold_price"] or 0) + 0.005:
@@ -430,6 +465,8 @@ def _parse_value(kind: str, column: str, vtype: str, text: str, row) -> object:
         if d is None:
             raise ValueError("I couldn't read that date. Try 2026-06-15 or 15/06/2026.")
         iso = d.isoformat()
+        if column == "expense_date" and d > date.today():
+            raise ValueError("That date is in the future — send today's date or an earlier one.")
         if column == "start_date" and iso > row["end_date"]:
             raise ValueError(
                 f"That's after the end date ({row['end_date']}). Change the end date first."
@@ -480,29 +517,35 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def _apply_tg(update: Update, context: ContextTypes.DEFAULT_TYPE, row, contact: dict):
-    """Telegram ID -> look the username up now; username only -> store it (and stop tracking an old ID)."""
+    """Given an ID -> find the username; given a @username -> find the ID. Whatever can't be found yet fills in later."""
+    typed_id = bool(contact["tg_id"])
+    res = await tgsync.resolve_contact(context.bot, contact["tg_id"], None if typed_id else contact["tg_username"])
+    bot_name = context.bot.username
+    start_link = f"https://t.me/{bot_name}" if bot_name else "this bot"
     notes = ""
-    if contact["tg_id"]:
-        status, username = await tgsync.lookup(context.bot, contact["tg_id"])
-        if status == tgsync.OK:
-            final_username = username
-            notes = (f"Found <b>@{esc(username)}</b> — it will stay up to date automatically."
-                     if username else "Found them, but they have no public username yet — I'll pick it up if they add one.")
+    if res["status"] == tgsync.OK:
+        tg_id, username = res["tg_id"], res["tg_username"]
+        if typed_id:
+            notes = (f"Found <b>@{esc(username)}</b> — it will stay up to date automatically." if username
+                     else "Found them, but they have no public username yet — I'll pick it up if they add one.")
         else:
-            final_username = row.get("tg_username")  # keep what we had until we can look it up
-            bot_name = context.bot.username
-            notes = ("I can't see this person on Telegram yet, so their username isn't filled in. "
-                     + (f"Ask them to open https://t.me/{bot_name} and press Start" if bot_name
-                        else "Ask them to open this bot and press Start")
-                     + "; the daily check will then fill it in.")
-        changes = {"tg_id": contact["tg_id"], "tg_username": final_username}
-        linked = db.link_customer_tg(row.get("customer"), contact["tg_id"], final_username)
+            notes = (f"Found their ID <code>{tg_id}</code> — the username will stay up to date automatically.")
+    else:
+        if typed_id:
+            tg_id, username = contact["tg_id"], row.get("tg_username")  # keep what we had until we can look it up
+            notes = (f"I can't see this person on Telegram yet, so their username isn't filled in. "
+                     f"Ask them to open {start_link} and press Start; I'll then fill it in automatically.")
+        else:
+            tg_id, username = None, contact["tg_username"]
+            notes = (f"I can't see their numeric ID yet. Ask them to open {start_link} and press Start — "
+                     "I'll then fill the ID in automatically.")
+            if row.get("tg_id"):
+                notes += "\n(The old ID was removed because you gave a different username.)"
+    changes = {"tg_id": tg_id, "tg_username": username}
+    if tg_id:
+        linked = db.link_customer_tg(row.get("customer"), tg_id, username)
         if linked:
             notes += f"\nAlso linked this ID to {linked} older entr{'y' if linked == 1 else 'ies'} of this customer."
-    else:
-        changes = {"tg_id": None, "tg_username": contact["tg_username"]}
-        if row.get("tg_id") and contact["tg_username"]:
-            notes = "Automatic username updates are off for this entry — send the numeric ID instead to keep it updated."
     return await _apply(update, context, changes, notes=notes)
 
 
@@ -558,6 +601,7 @@ def build_conversation() -> ConversationHandler:
             CommandHandler("editsale", editsale_cmd),
             CommandHandler("editsub", editsub_cmd),
             CommandHandler("edit", edit_cmd),
+            CommandHandler("editexpense", editexpense_cmd),
         ],
         states={
             CHOOSE: [button],
