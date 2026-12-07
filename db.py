@@ -1,5 +1,6 @@
 import psycopg2
 import psycopg2.extras
+import calendar
 import json
 from datetime import date, timedelta
 from contextlib import contextmanager
@@ -114,6 +115,45 @@ def init_db():
                 converted_sub_id INTEGER,
                 reminded_soon INTEGER DEFAULT 0,
                 reminded_due INTEGER DEFAULT 0,
+                created_at TIMESTAMPTZ DEFAULT now()
+            )
+        """)
+        # everyone who has messaged the bot: Telegram only tells a bot who someone is when THEY contact it, so we
+        # remember each person's numeric ID + current username. That's what lets us turn a @username into an ID
+        # (and an ID into a username) without any further look-up.
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS tg_seen (
+                tg_id BIGINT PRIMARY KEY,
+                username TEXT,
+                first_name TEXT,
+                first_seen TIMESTAMPTZ DEFAULT now(),
+                last_seen TIMESTAMPTZ DEFAULT now()
+            )
+        """)
+        # business expenses (ads, rent, salaries, tools...) -- subtracted from profit in the month-end report
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS expenses (
+                id SERIAL PRIMARY KEY,
+                expense_date TEXT NOT NULL,
+                amount DOUBLE PRECISION NOT NULL,
+                category TEXT NOT NULL,
+                note TEXT,
+                logged_by TEXT,
+                recurring_id INTEGER,
+                created_at TIMESTAMPTZ DEFAULT now()
+            )
+        """)
+        # "every month on day N" templates; a daily job adds the real expense when it falls due
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS recurring_expenses (
+                id SERIAL PRIMARY KEY,
+                amount DOUBLE PRECISION NOT NULL,
+                category TEXT NOT NULL,
+                note TEXT,
+                day_of_month INTEGER NOT NULL,
+                last_month TEXT,
+                active INTEGER DEFAULT 1,
+                logged_by TEXT,
                 created_at TIMESTAMPTZ DEFAULT now()
             )
         """)
@@ -396,6 +436,7 @@ def update_subscription(sub_id, sold_price, cost_price):
 # ---------- generic field editor (used by the /editsale and /editsub screens) ----------
 
 _EDITABLE = {
+    "expense": ("expenses", {"amount", "category", "note", "expense_date"}),
     "sale": ("sales", {
         "item", "customer", "sale_date", "sold_price", "cost_price", "discount",
         "payment_method", "amount_paid", "seller", "supplier", "tg_username", "tg_id",
@@ -526,8 +567,10 @@ def profit_summary(since_date: str = None):
 
 def monthly_profit_summary(num_months: int = 6):
     """
-    Returns a list of dicts, most recent month first:
-    [{month, sales_profit, sub_profit, total_profit, revenue}, ...]
+    Most recent month first:
+    [{month, sales_profit, sub_profit, total_profit, revenue, expenses, trial_cost, net}, ...]
+    total_profit is the gross profit (before expenses); net = total_profit - expenses - trial_cost.
+    Months that only have expenses are included too.
     """
     with get_conn() as conn:
         sales_rows = conn.execute(
@@ -538,28 +581,41 @@ def monthly_profit_summary(num_months: int = 6):
             "SELECT LEFT(start_date,7) as month, COALESCE(SUM(profit),0) as profit, "
             "COALESCE(SUM(sold_price),0) as revenue FROM subscriptions GROUP BY month"
         ).fetchall()
+        exp_rows = conn.execute(
+            "SELECT LEFT(expense_date,7) as month, COALESCE(SUM(amount),0) as total FROM expenses GROUP BY month"
+        ).fetchall()
+        trial_rows = conn.execute(
+            "SELECT LEFT(start_date,7) as month, COALESCE(SUM(cost_price),0) as total FROM trials GROUP BY month"
+        ).fetchall()
 
+    blank = lambda: {"sales_profit": 0.0, "sub_profit": 0.0, "revenue": 0.0, "expenses": 0.0, "trial_cost": 0.0}
     combined = {}
     for r in sales_rows:
-        m = r["month"]
-        combined.setdefault(m, {"sales_profit": 0.0, "sub_profit": 0.0, "revenue": 0.0})
-        combined[m]["sales_profit"] += r["profit"]
-        combined[m]["revenue"] += r["revenue"]
+        m = combined.setdefault(r["month"], blank())
+        m["sales_profit"] += r["profit"]
+        m["revenue"] += r["revenue"]
     for r in sub_rows:
-        m = r["month"]
-        combined.setdefault(m, {"sales_profit": 0.0, "sub_profit": 0.0, "revenue": 0.0})
-        combined[m]["sub_profit"] += r["profit"]
-        combined[m]["revenue"] += r["revenue"]
+        m = combined.setdefault(r["month"], blank())
+        m["sub_profit"] += r["profit"]
+        m["revenue"] += r["revenue"]
+    for r in exp_rows:
+        combined.setdefault(r["month"], blank())["expenses"] += r["total"]
+    for r in trial_rows:
+        combined.setdefault(r["month"], blank())["trial_cost"] += r["total"]
 
     result = []
     for month in sorted(combined.keys(), reverse=True)[:num_months]:
         d = combined[month]
+        gross = d["sales_profit"] + d["sub_profit"]
         result.append({
             "month": month,
             "sales_profit": d["sales_profit"],
             "sub_profit": d["sub_profit"],
-            "total_profit": d["sales_profit"] + d["sub_profit"],
+            "total_profit": gross,
             "revenue": d["revenue"],
+            "expenses": d["expenses"],
+            "trial_cost": d["trial_cost"],
+            "net": gross - d["expenses"] - d["trial_cost"],
         })
     return result
 
@@ -849,6 +905,8 @@ def full_backup_dict():
         settings = conn.execute("SELECT * FROM settings").fetchall()
         products = conn.execute("SELECT * FROM products ORDER BY id").fetchall()
         trials = conn.execute("SELECT * FROM trials ORDER BY id").fetchall()
+        expenses = conn.execute("SELECT * FROM expenses ORDER BY id").fetchall()
+        recurring = conn.execute("SELECT * FROM recurring_expenses ORDER BY id").fetchall()
         compensations = conn.execute("SELECT * FROM compensations ORDER BY id").fetchall()
     return {
         "sales": [dict(r) for r in sales],
@@ -856,6 +914,8 @@ def full_backup_dict():
         "staff": [dict(r) for r in staff],
         "products": [dict(r) for r in products],
         "trials": [dict(r) for r in trials],
+        "expenses": [dict(r) for r in expenses],
+        "recurring_expenses": [dict(r) for r in recurring],
         "compensations": [dict(r) for r in compensations],
         "settings": {r["key"]: r["value"] for r in settings},
     }
@@ -997,6 +1057,65 @@ def link_customer_tg(name, tg_id, username) -> int:
             total += cur.rowcount
         conn.commit()
     return total
+
+
+def note_tg_seen(tg_id: int, username, first_name=None) -> None:
+    """Remember who this person is. A username can only belong to one person, so it's taken off anyone else."""
+    with get_conn() as conn:
+        if username:
+            conn.execute("UPDATE tg_seen SET username=NULL WHERE LOWER(username)=LOWER(%s) AND tg_id<>%s",
+                         (username, tg_id))
+        conn.execute(
+            "INSERT INTO tg_seen (tg_id, username, first_name) VALUES (%s, %s, %s) "
+            "ON CONFLICT (tg_id) DO UPDATE SET username=EXCLUDED.username, first_name=EXCLUDED.first_name, "
+            "last_seen=now()",
+            (tg_id, username, first_name),
+        )
+        conn.commit()
+
+
+def tg_seen_by_username(username: str):
+    with get_conn() as conn:
+        return conn.execute("SELECT * FROM tg_seen WHERE LOWER(username)=LOWER(%s)", (username,)).fetchone()
+
+
+def tg_seen_by_id(tg_id: int):
+    with get_conn() as conn:
+        return conn.execute("SELECT * FROM tg_seen WHERE tg_id=%s", (tg_id,)).fetchone()
+
+
+def pending_tg_usernames() -> list:
+    """Usernames saved on entries that don't have a numeric ID yet (lower-case, each once)."""
+    with get_conn() as conn:
+        rows = conn.execute(
+            "SELECT DISTINCT LOWER(tg_username) AS u FROM ("
+            " SELECT tg_username FROM subscriptions WHERE tg_id IS NULL AND COALESCE(tg_username, '') <> '' "
+            " UNION ALL "
+            " SELECT tg_username FROM sales WHERE tg_id IS NULL AND COALESCE(tg_username, '') <> ''"
+            ") t ORDER BY 1"
+        ).fetchall()
+    return [r["u"] for r in rows]
+
+
+def link_id_by_username(tg_id: int, username: str) -> list:
+    """
+    We now know the numeric ID behind this @username: put it on every entry that has the username but no ID
+    (and use Telegram's exact spelling of the username). Returns the customers' names, one per entry.
+    """
+    customers = []
+    with get_conn() as conn:
+        for table in ("subscriptions", "sales"):
+            rows = conn.execute(
+                f"SELECT customer FROM {table} WHERE tg_id IS NULL AND LOWER(tg_username)=LOWER(%s)", (username,)
+            ).fetchall()
+            if rows:
+                conn.execute(
+                    f"UPDATE {table} SET tg_id=%s, tg_username=%s WHERE tg_id IS NULL AND LOWER(tg_username)=LOWER(%s)",
+                    (tg_id, username, username),
+                )
+                customers += [r["customer"] for r in rows]
+        conn.commit()
+    return customers
 
 
 def tg_ids_to_check() -> list:
@@ -1286,6 +1405,164 @@ def trial_stats(since_iso: str) -> dict:
         stats["cost"] += r["cost"]
     stats["started"] = stats["active"] + stats["converted"] + stats["lost"]
     return stats
+
+
+# ---------- expenses ----------
+
+def add_expense(amount: float, category: str, note, day: date, logged_by, recurring_id=None) -> int:
+    with get_conn() as conn:
+        row = conn.execute(
+            "INSERT INTO expenses (expense_date, amount, category, note, logged_by, recurring_id) "
+            "VALUES (%s, %s, %s, %s, %s, %s) RETURNING id",
+            (day.isoformat(), amount, category, note, logged_by, recurring_id),
+        ).fetchone()
+        conn.commit()
+    return row["id"]
+
+
+def list_expenses(year_month: str, limit: int = None):
+    sql = "SELECT * FROM expenses WHERE LEFT(expense_date,7)=%s ORDER BY expense_date DESC, id DESC"
+    params = [year_month]
+    if limit:
+        sql += " LIMIT %s"
+        params.append(limit)
+    with get_conn() as conn:
+        return conn.execute(sql, params).fetchall()
+
+
+def list_all_expenses():
+    with get_conn() as conn:
+        return conn.execute("SELECT * FROM expenses ORDER BY expense_date, id").fetchall()
+
+
+def delete_expense(expense_id: int):
+    """Removes it and returns the row that was removed (None if there was no such expense)."""
+    with get_conn() as conn:
+        row = conn.execute("SELECT * FROM expenses WHERE id=%s", (expense_id,)).fetchone()
+        if row:
+            conn.execute("DELETE FROM expenses WHERE id=%s", (expense_id,))
+            conn.commit()
+        return row
+
+
+def find_duplicate_expenses(amount: float, category: str, day_iso: str, note, limit: int = 3):
+    with get_conn() as conn:
+        return conn.execute(
+            "SELECT * FROM expenses WHERE ABS(amount - %s) < 0.005 AND LOWER(category) = LOWER(%s) "
+            "AND expense_date = %s AND COALESCE(LOWER(note), '') = COALESCE(LOWER(%s), '') ORDER BY id DESC LIMIT %s",
+            (amount, category, day_iso, note, limit),
+        ).fetchall()
+
+
+def expense_categories(limit: int = 6) -> list:
+    """Categories you've used, most used first (one spelling each)."""
+    with get_conn() as conn:
+        rows = conn.execute(
+            "SELECT MIN(category) AS category, COUNT(*) AS n FROM expenses GROUP BY LOWER(category) "
+            "ORDER BY n DESC, MIN(category) LIMIT %s", (limit,),
+        ).fetchall()
+    return [r["category"] for r in rows]
+
+
+def add_recurring(amount: float, category: str, note, day_of_month: int, last_month: str, logged_by) -> int:
+    with get_conn() as conn:
+        row = conn.execute(
+            "INSERT INTO recurring_expenses (amount, category, note, day_of_month, last_month, logged_by) "
+            "VALUES (%s, %s, %s, %s, %s, %s) RETURNING id",
+            (amount, category, note, day_of_month, last_month, logged_by),
+        ).fetchone()
+        conn.commit()
+    return row["id"]
+
+
+def list_recurring(active_only: bool = True):
+    with get_conn() as conn:
+        sql = "SELECT * FROM recurring_expenses" + (" WHERE active=1" if active_only else "") + " ORDER BY id"
+        return conn.execute(sql).fetchall()
+
+
+def stop_recurring(recurring_id: int):
+    """Stops a monthly expense (past ones stay). Returns the template, or None if it was missing / already stopped."""
+    with get_conn() as conn:
+        row = conn.execute("SELECT * FROM recurring_expenses WHERE id=%s AND active=1", (recurring_id,)).fetchone()
+        if row:
+            conn.execute("UPDATE recurring_expenses SET active=0 WHERE id=%s", (recurring_id,))
+            conn.commit()
+        return row
+
+
+def recurring_due_date(template, year: int, month: int) -> date:
+    """The day a monthly expense falls in this month (a 31st becomes the 28th/29th/30th in shorter months)."""
+    return date(year, month, min(template["day_of_month"], calendar.monthrange(year, month)[1]))
+
+
+def post_due_recurring(today: date) -> list:
+    """
+    Adds this month's expense for every active monthly template whose day has come and that hasn't been added
+    for this month yet. Missed days within the month are caught up (dated on the day they were due).
+    Returns [{id, amount, category, note, date}, ...] for the ones just added.
+    """
+    ym, created = today.strftime("%Y-%m"), []
+    with get_conn() as conn:
+        for t in conn.execute("SELECT * FROM recurring_expenses WHERE active=1 ORDER BY id").fetchall():
+            if t["last_month"] == ym:
+                continue
+            due = recurring_due_date(t, today.year, today.month)
+            if today < due:
+                continue
+            row = conn.execute(
+                "INSERT INTO expenses (expense_date, amount, category, note, logged_by, recurring_id) "
+                "VALUES (%s, %s, %s, %s, %s, %s) RETURNING id",
+                (due.isoformat(), t["amount"], t["category"], t["note"], t["logged_by"], t["id"]),
+            ).fetchone()
+            conn.execute("UPDATE recurring_expenses SET last_month=%s WHERE id=%s", (ym, t["id"]))
+            created.append({"id": row["id"], "amount": t["amount"], "category": t["category"],
+                            "note": t["note"], "date": due.isoformat()})
+        conn.commit()
+    return created
+
+
+def month_report(year_month: str) -> dict:
+    """
+    Everything for one month ('YYYY-MM'): sales by sale date, subscriptions by start date (the same basis as
+    /monthly and /stats), expenses by their date, and the cost of free trials started that month.
+    net_profit = gross_profit - expenses_total - trial_cost.
+    """
+    def part(conn, table, datecol):
+        return conn.execute(
+            f"SELECT COUNT(*) AS n, COALESCE(SUM(sold_price),0) AS revenue, COALESCE(SUM(cost_price),0) AS cost, "
+            f"COALESCE(SUM(profit),0) AS profit, COALESCE(SUM(COALESCE(amount_paid, sold_price)),0) AS collected "
+            f"FROM {table} WHERE LEFT({datecol},7) = %s", (year_month,),
+        ).fetchone()
+
+    with get_conn() as conn:
+        s = part(conn, "sales", "sale_date")
+        u = part(conn, "subscriptions", "start_date")
+        cats = conn.execute(
+            "SELECT MIN(category) AS category, COALESCE(SUM(amount),0) AS total, COUNT(*) AS n FROM expenses "
+            "WHERE LEFT(expense_date,7) = %s GROUP BY LOWER(category) ORDER BY total DESC, MIN(category)",
+            (year_month,),
+        ).fetchall()
+        t = conn.execute(
+            "SELECT COALESCE(SUM(cost_price),0) AS cost, COUNT(*) AS n FROM trials WHERE LEFT(start_date,7) = %s",
+            (year_month,),
+        ).fetchone()
+    revenue = s["revenue"] + u["revenue"]
+    gross = s["profit"] + u["profit"]
+    collected = s["collected"] + u["collected"]
+    expenses_total = sum(c["total"] for c in cats)
+    net = gross - expenses_total - t["cost"]
+    return {
+        "month": year_month,
+        "sales_n": s["n"], "subs_n": u["n"],
+        "revenue": revenue, "goods_cost": s["cost"] + u["cost"], "gross_profit": gross,
+        "collected": collected, "owed": max(revenue - collected, 0.0),
+        "categories": [(c["category"], c["total"], c["n"]) for c in cats], "expenses_total": expenses_total,
+        "expense_n": sum(c["n"] for c in cats),
+        "trial_cost": t["cost"], "trial_n": t["n"],
+        "net_profit": net,
+        "has_data": bool(s["n"] or u["n"] or cats or t["n"]),
+    }
 
 
 # ---------- outage compensation ----------
