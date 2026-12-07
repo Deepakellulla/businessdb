@@ -16,6 +16,7 @@ from telegram.ext import (
     ConversationHandler,
     CallbackQueryHandler,
     ContextTypes,
+    TypeHandler,
 )
 
 import alerts
@@ -23,13 +24,14 @@ import assign
 import compensation
 import db
 import editentry
+import finance
 import flow
 import sheets
 import tgsync
 import trials
 from config import (
     BOT_TOKEN, REMINDER_HOUR, REMINDER_MINUTE, REMINDER_DAYS_BEFORE,
-    HEALTH_CHECK_SECONDS, MORNING_SUMMARY_HOUR, MORNING_SUMMARY_MINUTE, TG_SYNC_HOUR, TG_SYNC_MINUTE, TIMEZONE, TZINFO,
+    FINANCE_HOUR, FINANCE_MINUTE, HEALTH_CHECK_SECONDS, MORNING_SUMMARY_HOUR, MORNING_SUMMARY_MINUTE, TG_SYNC_HOUR, TG_SYNC_MINUTE, TIMEZONE, TZINFO,
 )
 from helpers import (
     ack, display_name, esc, is_lifetime_duration, money, normalize_phone,
@@ -70,7 +72,8 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "🧾 /newsale · 📋 /newsub · 🧪 /newtrial · ↩️ /undo (take back your last entry)\n\n"
         "<b>Money owed &amp; renewals</b>\n"
         "🔴 /dues · 💰 /receive · ⏳ /expiring · 🔁 /renew · 📞 /setphone\n"
-        "🧪 /trials · 🛠 /compensate (add days after an outage) · /compensations\n\n"
+        "🧪 /trials · 🛠 /compensate (add days after an outage) · /compensations\n"
+        "💸 /expense · /expenses · 📅 /month (net profit) · 🔁 /recurring  (owner)\n\n"
         "<b>Reports</b>\n"
         "☀️ /summary · 📊 /stats · 📅 /monthly · 🏆 /top · 📈 /abc · ♻️ /renewal · 🏭 /suppliers\n"
         "👤 /customer &lt;name&gt; · 🔍 /search &lt;keyword&gt;\n\n"
@@ -322,6 +325,15 @@ async def sales_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def monthly_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     args = context.args
+    owner = is_owner(update)
+    if args and "-" in args[0] and owner:
+        try:
+            ym = finance.parse_month(args[0], date.today())
+        except ValueError as e:
+            await reply_to(update, f"⚠️ {esc(e)} Try <code>/monthly 2026-05</code>.")
+            return
+        await reply_long(update, finance.report_text(ym), reply_markup=finance.month_keyboard(ym))
+        return
     if args and "-" in args[0]:
         ym = args[0].strip()
         data = db.profit_for_month(ym)
@@ -349,12 +361,20 @@ async def monthly_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     lines = ["📅 <b>Monthly profit</b> (most recent first)"]
     for r in rows:
-        lines.append(
-            f"• {r['month']} — total <b>{r['total_profit']:.2f}</b> "
-            f"(sales {r['sales_profit']:.2f} + subs {r['sub_profit']:.2f}), "
-            f"revenue {r['revenue']:.2f}"
-        )
-    lines.append("\n<i>Tip: /monthly 2026-05 for one specific month, /monthly 12 for last 12 months.</i>")
+        if owner:  # the owner also sees what's left after expenses
+            lines.append(
+                f"• {r['month']} — net <b>{r['net']:.2f}</b> "
+                f"(gross {r['total_profit']:.2f} − expenses {r['expenses'] + r['trial_cost']:.2f}), "
+                f"revenue {r['revenue']:.2f}"
+            )
+        else:
+            lines.append(
+                f"• {r['month']} — total <b>{r['total_profit']:.2f}</b> "
+                f"(sales {r['sales_profit']:.2f} + subs {r['sub_profit']:.2f}), "
+                f"revenue {r['revenue']:.2f}"
+            )
+    lines.append("\n<i>Tip: /monthly 2026-05 for one specific month, /monthly 12 for last 12 months"
+                 + (", /month for the full month-end report.</i>" if owner else ".</i>"))
     await reply_to(update, "\n".join(lines))
 
 
@@ -602,6 +622,17 @@ async def export_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     else:
         await reply_to(update, "No sales to export.")
 
+    if is_owner(update):
+        expenses = db.list_all_expenses()
+        if expenses:
+            await reply_document_to(
+                update,
+                document=InputFile(io.BytesIO(_rows_to_csv_bytes(
+                    expenses, ["id", "expense_date", "category", "amount", "note", "recurring_id", "logged_by"])),
+                    filename="expenses_export.csv"),
+                caption="💸 Expenses export",
+            )
+
     if subs:
         subs_csv = _rows_to_csv_bytes(
             subs,
@@ -631,7 +662,7 @@ async def backup_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         ),
         caption=(
             f"💾 Full backup as of {date.today().isoformat()} — "
-            f"{len(data['sales'])} sales, {len(data['subscriptions'])} subscriptions, {len(data['trials'])} trials"
+            f"{len(data['sales'])} sales, {len(data['subscriptions'])} subscriptions, {len(data['trials'])} trials, {len(data['expenses'])} expenses"
         ),
     )
 
@@ -662,21 +693,24 @@ async def syncusernames_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Run the Telegram username check right now (it also runs by itself every day)."""
     if not await require_auth(update):
         return
-    n = len(db.tg_ids_to_check())
-    if n == 0:
-        await reply_to(update, "ℹ️ No Telegram IDs saved yet. Add a customer's numeric ID when logging "
-                               "(or with /editsub) and I'll keep their username up to date.")
+    ids, names = len(db.tg_ids_to_check()), len(db.pending_tg_usernames())
+    if ids == 0 and names == 0:
+        await reply_to(update, "ℹ️ No Telegram contacts saved yet. Add a customer's @username or numeric ID when "
+                               "logging (or with /editsub) and I'll find the other one and keep it up to date.")
         return
-    await reply_to(update, f"🔄 Checking {n} Telegram ID{'s' if n != 1 else ''}…")
+    await reply_to(update, f"🔄 Checking {ids} ID{'s' if ids != 1 else ''} and {names} username{'s' if names != 1 else ''}…")
     result = await tgsync.sync_all(context.bot)
-    lines = [f"✅ Checked <b>{result['checked']}</b> · updated <b>{len(result['changes'])}</b>"]
-    if result["unreachable"]:
-        lines.append(f"👀 {result['unreachable']} can't be seen yet — they need to open this bot and press Start.")
+    lines = [f"✅ Checked <b>{result['checked']}</b> IDs · usernames updated <b>{len(result['changes'])}</b> · "
+             f"new IDs found <b>{len(result['linked'])}</b>"]
+    not_seen = result["unreachable"] + result["waiting"]
+    if not_seen:
+        lines.append(f"👀 {not_seen} can't be seen yet — they need to open this bot and press Start; "
+                     "I'll fill them in automatically as soon as they do.")
     if result["errors"]:
         lines.append(f"⚠️ {result['errors']} couldn't be checked right now (Telegram error) — try again later.")
-    if result["changes"]:
+    if result["changes"] or result["linked"]:
         lines.append("")
-        lines.append(tgsync._changes_text(result["changes"]))
+        lines.append(tgsync._changes_text(result["changes"], result["linked"]))
         resync_sheets_in_background()
     await reply_long(update, "\n".join(lines))
 
@@ -995,7 +1029,7 @@ async def setphone_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 # ================= daily summary =================
 
-def build_summary(today: date) -> str:
+def build_summary(today: date, include_finance: bool = False) -> str:
     yesterday = today - timedelta(days=1)
     y = db.period_totals(yesterday.isoformat(), yesterday.isoformat())
     t = db.period_totals(today.isoformat(), today.isoformat())
@@ -1025,6 +1059,10 @@ def build_summary(today: date) -> str:
             lines.append(f"• #{r['id']} {esc(r['customer'])} — {esc(r['item'])} — {when}")
         if len(expiring) > 6:
             lines.append(f"…and {len(expiring) - 6} more — /expiring")
+    if include_finance:  # expenses are owner-only: staff running /summary never see them
+        month_line = finance.month_to_date_line(today)
+        if month_line:
+            lines.append("\n" + month_line)
     trial_line = trials.attention_line(today)
     if trial_line:
         lines.append("\n" + trial_line)
@@ -1038,7 +1076,7 @@ def build_summary(today: date) -> str:
 async def summary_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await require_auth(update):
         return
-    await reply_long(update, build_summary(date.today()))
+    await reply_long(update, build_summary(date.today(), include_finance=is_owner(update)))
 
 
 async def morning_summary(context: ContextTypes.DEFAULT_TYPE):
@@ -1047,7 +1085,7 @@ async def morning_summary(context: ContextTypes.DEFAULT_TYPE):
         return
     try:
         await context.bot.send_message(
-            chat_id=owner_id, text=build_summary(date.today()), parse_mode=ParseMode.HTML
+            chat_id=owner_id, text=build_summary(date.today(), include_finance=True), parse_mode=ParseMode.HTML
         )
     except Exception as e:
         await alerts.report(e, "Morning summary")
@@ -1184,6 +1222,10 @@ COMMAND_MENU = [
     ("sales", "Recent sales"),
     ("stats", "Profit summary"),
     ("monthly", "Profit by month"),
+    ("expense", "Log an expense (owner)"),
+    ("expenses", "This month's expenses (owner)"),
+    ("month", "Month-end profit report (owner)"),
+    ("recurring", "Monthly recurring expenses (owner)"),
     ("customer", "A customer's history"),
     ("search", "Search sales & subscriptions"),
     ("top", "Top customers, products & sellers"),
@@ -1237,6 +1279,9 @@ async def _stale_form_button(update: Update, context: ContextTypes.DEFAULT_TYPE)
 def build_app() -> Application:
     app = Application.builder().token(BOT_TOKEN).post_init(post_init).build()
 
+    # runs before everything else (group -1) and never blocks the real handler: remembers who each person is
+    app.add_handler(TypeHandler(Update, tgsync.track_user), group=-1)
+
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("menu", menu_cmd))
     app.add_handler(CommandHandler("myid", myid_cmd))
@@ -1272,6 +1317,14 @@ def build_app() -> Application:
     app.add_handler(CommandHandler("backup", backup_cmd))
     app.add_handler(CommandHandler("syncsheets", syncsheets_cmd))
     app.add_handler(CommandHandler("syncusernames", syncusernames_cmd))
+    app.add_handler(CommandHandler("month", finance.month_cmd))
+    app.add_handler(CommandHandler("expenses", finance.expenses_cmd))
+    app.add_handler(CommandHandler("delexpense", finance.delexpense_cmd))
+    app.add_handler(CommandHandler("recurring", finance.recurring_cmd))
+    app.add_handler(CallbackQueryHandler(finance.month_button, pattern=r"^mo:\d{4}-\d{2}$"))
+    app.add_handler(CallbackQueryHandler(finance.month_expenses_button, pattern=r"^mx:\d{4}-\d{2}$"))
+    app.add_handler(CallbackQueryHandler(finance.expense_button, pattern=r"^ex:(del:\d+|yes:\d+|no)$"))
+    app.add_handler(CallbackQueryHandler(finance.recurring_stop_button, pattern=r"^rx:stop:\d+$"))
     app.add_handler(CommandHandler("trials", trials.trials_cmd))
     app.add_handler(CommandHandler("deltrial", trials.deltrial_cmd))
     app.add_handler(CommandHandler("compensations", compensation.compensations_cmd))
@@ -1305,6 +1358,10 @@ def build_app() -> Application:
     app.job_queue.run_daily(
         check_reminders, time=dtime(hour=REMINDER_HOUR, minute=REMINDER_MINUTE, tzinfo=TZINFO),
     )
+    if FINANCE_HOUR >= 0:
+        app.job_queue.run_daily(
+            finance.daily_job, time=dtime(hour=FINANCE_HOUR, minute=FINANCE_MINUTE, tzinfo=TZINFO),
+        )
     if HEALTH_CHECK_SECONDS > 0:
         app.job_queue.run_repeating(alerts.health_job, interval=HEALTH_CHECK_SECONDS, first=30)
     if TG_SYNC_HOUR >= 0:
