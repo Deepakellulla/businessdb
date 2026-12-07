@@ -55,6 +55,12 @@ OWNER_CHAT_ID = os.getenv("OWNER_CHAT_ID")
 HEALTHCHECK_URL = os.getenv("HEALTHCHECK_URL")
 HEALTH_CHECK_SECONDS = int(os.getenv("HEALTH_CHECK_SECONDS", "300"))   # how often the DB check/ping runs; 0 = off
 
+# Daily housekeeping for expenses: adds monthly recurring expenses (rent, salary...) when they fall due, and on the
+# 1st of each month sends you last month's profit report. Runs before the morning summary so that includes them.
+# Set FINANCE_HOUR=-1 to turn it off.
+FINANCE_HOUR = int(os.getenv("FINANCE_HOUR", "7"))
+FINANCE_MINUTE = int(os.getenv("FINANCE_MINUTE", "30"))
+
 # ---------- business rules ----------
 # The confirm screen warns when a sale's margin (profit / amount charged) is below this %.
 MIN_MARGIN_PCT = float(os.getenv("MIN_MARGIN_PCT", "10"))
