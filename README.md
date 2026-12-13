@@ -44,6 +44,7 @@ automatically reminds you before — and when — a subscription ends.
 **Data**
 - `/export` (CSV) · `/backup` (JSON, includes products) · `/syncsheets` (see Google Sheets below)
 - `/expense`, `/expenses`, `/editexpense`, `/delexpense`, `/recurring`, `/month` — expenses and month-end net profit (see *Expenses and month-end profit*)
+- `/adreturn` — what each platform's ads brought in · `/costs` — supplier cost changes (see *Ad return* and *Cost-creep alerts*)
 - `/newtrial`, `/trials`, `/deltrial` — free trials (see *Free trials*) · `/compensate`, `/compensations` — add days after an outage (see *Outage compensation*) · `/health`, `/testalert` — alerts (see *Alerts when something breaks*)
 - `/syncusernames` — re-check every saved Telegram ID right now and update any changed usernames (see *Customers' Telegram* below)
 - `/editsale <id>` / `/editsub <id>` (or `/edit sale <id>` / `/edit sub <id>`) — open an entry and change **any field** (item, customer, Telegram username, date, prices, discount, payment method, amount paid, seller, supplier; for subscriptions also phone, start and end date). Tap a field, send the new value, repeat, then tap Done. Profit, gross price and the paid/due amount are recalculated automatically.
@@ -184,6 +185,31 @@ Log what you spend, and at month-end see how much profit you actually kept.
 **How the numbers are worked out:** *gross profit* is exactly what `/stats` and `/monthly` already showed (sales counted on their sale date, subscriptions on their start date; renewals count in the month they're renewed). **Net profit = gross profit − that month's expenses − what free trials cost you.** Expenses count in the month of their *date*.
 
 **Owner only:** all of this — including the expense lines in `/summary` and `/monthly` — is hidden from staff, because expenses include things like salaries. `FINANCE_HOUR`/`FINANCE_MINUTE` (default 07:30) set when recurring expenses are added and the monthly report is sent; `-1` turns that job off.
+
+## Ad return — what your ads actually brought in (owner only)
+
+When you log an ad expense, the bot asks **which platform the customers from that ad end up buying on**. It then matches ad spend with the sales on that platform:
+
+- Log it as usual with `/expense` — any category like *Ads, Instagram ads, Marketing, Promotion…* asks for the platform (it suggests the one named in the category, plus the standard three and any platform you already use). Choose **Not for one platform** to skip. A monthly ad budget (*Every month*) keeps its platform each month, and `/editexpense` can add or change the platform later.
+- **`/adreturn`** (default: last 3 months) · `/adreturn 1m` · `/adreturn 6m` · `/adreturn last` · `/adreturn 2026-10`. For each platform with ad spend it shows: the ads, the sales on that platform and how many times the ad spend that is (**4.0×**), gross profit **minus the ads** and the return on it, **new customers and the cost per new customer**, and a plain verdict — *✅ Paying for itself* or *🔻 Not paying back yet*. It also lists platforms that sell **with no ad spend**, ad-like spend you forgot to tag, and orders with no platform recorded. `/month` gets a one-line summary.
+- **"New customer"** = a named customer whose very first purchase ever (sale or subscription) was in the period, counted under the platform of that purchase.
+- **Read it fairly:** ads can take weeks to pay off, so judge over 2–3 months, and the bot flags when there are fewer than 3 new customers ("too early to be sure"). The match assumes ad spend on a platform brings customers who buy on that same platform — if your Facebook ads send people to buy on WhatsApp, tag the ad *WhatsApp*.
+
+## Cost-creep alerts — when your supplier raises prices (owner gets the alert)
+
+Every time you save a sale or subscription, the bot compares what you paid with the last time you bought the **same thing**. If it's gone up by 10% or more, the owner gets a message right after the confirmation, whoever saved it:
+
+> 📈 **Cost went up:** Netflix (1 month, SupA)
+> Cost: 120.00 → **150.00** (+25%) — last bought at 120.00 on 2026-11-20
+> On this subscription (sold at 199.00) your margin falls from **40%** to **25%**.
+> To keep a 40% margin you'd need to charge about **249.00**.
+> [📝 Update saved cost to 150.00]
+
+- **"Same thing"** = same product + same supplier + same plan length (1-month, 3-month and 12-month plans are never compared with each other; neither are two suppliers; one-time sales are compared with each other).
+- It compares only with the **most recent** entry, so you hear about a rise once (the next entry at the new cost matches), and back-dating an old entry never raises a false alarm. A cost drop isn't pushed — it shows in `/costs`. A jump of 5× or more also says *double-check it isn't a typo*.
+- The **📝 Update saved cost** button changes the product's default cost (the one `/addproduct` saved), so new entries start from the new price.
+- **`/costs [days]`** (default 90) lists every product whose cost changed recently: what went **up**, what came **down**, since when, and the margin before → after at your latest selling price.
+- Change the sensitivity with `COST_ALERT_PCT` (default `10`; `0` turns the alerts off).
 
 ## Free trials
 
