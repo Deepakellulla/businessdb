@@ -61,6 +61,10 @@ HEALTH_CHECK_SECONDS = int(os.getenv("HEALTH_CHECK_SECONDS", "300"))   # how oft
 FINANCE_HOUR = int(os.getenv("FINANCE_HOUR", "7"))
 FINANCE_MINUTE = int(os.getenv("FINANCE_MINUTE", "30"))
 
+# Cost-creep alert: when what you pay for a product goes up by at least this many percent compared with the
+# last time you bought it, the owner gets a message. 0 turns the alerts off.
+COST_ALERT_PCT = float(os.getenv("COST_ALERT_PCT", "10"))
+
 # ---------- business rules ----------
 # The confirm screen warns when a sale's margin (profit / amount charged) is below this %.
 MIN_MARGIN_PCT = float(os.getenv("MIN_MARGIN_PCT", "10"))
