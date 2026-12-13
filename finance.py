@@ -6,6 +6,7 @@ Expenses and month-end profit.
     /editexpense <id>       change any field
     /month [which]          the profit report: revenue, cost, gross profit, expenses, NET PROFIT (what you keep)
     /recurring              monthly expenses (rent, salary, tools…) that are added automatically
+    /adreturn [period]      what each platform's ads brought in: sales, profit after the ads, cost per new customer
 
 Net profit = gross profit (sales + subscriptions, the same figures as /monthly and /stats)
              - the month's expenses - what free trials cost you.
@@ -21,7 +22,7 @@ from telegram.ext import ContextTypes
 
 import alerts
 import db
-from helpers import ack, esc, is_owner, money, reply_long, reply_to, require_auth
+from helpers import ack, esc, is_owner, looks_like_ad, money, reply_long, reply_to, require_auth
 
 logger = logging.getLogger(__name__)
 
@@ -113,6 +114,12 @@ def report_text(ym: str, today: date = None) -> str:
         lines.append("     none logged yet — add them with /expense")
     if r["trial_cost"] > 0.005:
         lines.append(f"🧪 Free-trial costs: {money(r['trial_cost'])}  ({r['trial_n']} trial{'s' if r['trial_n'] != 1 else ''})")
+    ads = db.ad_report(ym, ym)
+    if ads["spend"]:
+        ad_spend = sum(v["spend"] for v in ads["spend"].values())
+        ad_sales = sum(ads["sold"].get(p, {"revenue": 0.0})["revenue"] for p in ads["spend"])
+        lines.append(f"📣 Ads: {money(ad_spend)} → {money(ad_sales)} of sales on those platforms "
+                     f"({ad_sales / ad_spend:.1f}×) — /adreturn")
     lines.append("")
 
     net = r["net_profit"]
@@ -196,7 +203,8 @@ async def month_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
 def _expense_line(r) -> str:
     note = f" — {esc(r['note'])}" if r.get("note") else ""
     again = " 🔁" if r.get("recurring_id") else ""
-    return f"• #{r['id']} {r['expense_date'][5:]} · <b>{esc(r['category'])}</b> {money(r['amount'])}{note}{again}"
+    plat = f" · 📣 {esc(r['platform'])}" if r.get("platform") else ""
+    return f"• #{r['id']} {r['expense_date'][5:]} · <b>{esc(r['category'])}</b> {money(r['amount'])}{plat}{note}{again}"
 
 
 async def _send_expenses(update: Update, ym: str):
@@ -273,6 +281,101 @@ async def expense_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
     except Exception:
         pass
     await reply_to(update, f"🗑 Deleted expense #{expense_id}: {esc(row['category'])} {money(row['amount'])}.")
+
+
+# ------------------------------------------------------------------ ad return
+
+_ICONS = {"whatsapp": "📱", "telegram": "✈️", "instagram": "📸"}
+
+
+def ad_period(text: str, today: date):
+    """'' / 3m / last / 2026-10 / oct ... -> (from_ym, to_ym, title). Default: the last 3 months (ads take time to pay off)."""
+    t = (text or "").strip().lower() or "3m"
+    m = re.fullmatch(r"(\d{1,2})m", t)
+    if m:
+        n = int(m.group(1))
+        if not 1 <= n <= 24:
+            raise ValueError("Use between 1m and 24m (for example 3m).")
+        to = _ym(today)
+        frm = to
+        for _ in range(n - 1):
+            frm = prev_month(frm)
+        return frm, to, (f"last {n} months ({label(frm)} – {label(to)})" if n > 1 else f"{label(to)} so far")
+    ym = parse_month(t, today)
+    return ym, ym, label(ym)
+
+
+def ad_report_text(from_ym: str, to_ym: str, title: str) -> str:
+    r = db.ad_report(from_ym, to_ym)
+    rows = []
+    for p in set(r["spend"]) | set(r["sold"]):
+        sp, sd = r["spend"].get(p), r["sold"].get(p)
+        rows.append({"name": (sp or sd)["name"], "spend": sp["spend"] if sp else 0.0,
+                     "revenue": sd["revenue"] if sd else 0.0, "profit": sd["profit"] if sd else 0.0,
+                     "n": sd["n"] if sd else 0, "new": r["new_customers"].get(p, 0)})
+    with_ads = sorted([x for x in rows if x["spend"] > 0.005], key=lambda x: (-x["spend"], x["name"].lower()))
+    organic = sorted([x for x in rows if x["spend"] <= 0.005], key=lambda x: (-x["revenue"], x["name"].lower()))
+
+    lines = [f"📣 <b>Ad return — {title}</b>", ""]
+    if not with_ads:
+        lines.append("No ad spend tagged with a platform in this period.")
+        lines.append("Log ads with /expense (category <b>Ads</b>) and pick the platform — then I can show what they brought in.")
+        lines.append("")
+    for x in with_ads:
+        after = x["profit"] - x["spend"]
+        roas = x["revenue"] / x["spend"]
+        lines.append(f"{_ICONS.get(x['name'].lower(), '🌐')} <b>{esc(x['name'])}</b> — ads {money(x['spend'])}")
+        lines.append(f"   Sales on {esc(x['name'])}: {money(x['revenue'])} ({x['n']} order{'s' if x['n'] != 1 else ''}) → <b>{roas:.1f}×</b> the ad spend")
+        lines.append(f"   Gross profit {money(x['profit'])} − ads {money(x['spend'])} = <b>{money(after)}</b>  ({after / x['spend'] * 100:+.0f}% return)")
+        if x["new"]:
+            lines.append(f"   New customers: <b>{x['new']}</b> → {money(x['spend'] / x['new'])} per new customer")
+        else:
+            lines.append("   New customers: 0")
+        if x["revenue"] <= 0.005:
+            lines.append("   🔻 Nothing sold on this platform in this period yet")
+        elif after >= 0.005:
+            lines.append("   ✅ Paying for itself")
+        else:
+            lines.append("   🔻 Not paying back yet — the ads cost more than the profit they brought")
+        if x["new"] < 3:
+            lines.append(f"   <i>Only {x['new']} new customer{'s' if x['new'] != 1 else ''} so far — too early to be sure.</i>")
+        lines.append("")
+    if len(with_ads) > 1:
+        spend = sum(x["spend"] for x in with_ads)
+        rev = sum(x["revenue"] for x in with_ads)
+        profit = sum(x["profit"] for x in with_ads)
+        lines.append(f"<b>All ads:</b> {money(spend)} → {money(rev)} of sales ({rev / spend:.1f}×), "
+                     f"profit after ads {money(profit - spend)}")
+        lines.append("")
+    if organic:
+        lines.append("🌱 <b>Sales with no ad spend</b>")
+        lines += [f"   • {esc(x['name'])}: {money(x['revenue'])} (gross profit {money(x['profit'])})" for x in organic[:6]]
+        lines.append("")
+
+    untagged = [(c, a) for c, a in r["untagged"] if looks_like_ad(c)]
+    if untagged:
+        names = ", ".join(sorted({esc(c) for c, _ in untagged}))
+        lines.append(f"ℹ️ {money(sum(a for _, a in untagged))} of ad-like spend ({names}) has no platform, so it isn't counted above — "
+                     "set one with /editexpense.")
+    if r["no_platform"]["n"]:
+        lines.append(f"ℹ️ {r['no_platform']['n']} order{'s' if r['no_platform']['n'] != 1 else ''} "
+                     f"({money(r['no_platform']['revenue'])}) have no platform recorded, so they aren't counted above.")
+    lines.append("<i>Ad spend is matched with sales bought on the same platform in the same period. Ads can take weeks to pay off, "
+                 "so judge over 2–3 months (/adreturn 3m). If ads on one platform send people to buy on another, tag the ad "
+                 "with where they buy.</i>")
+    return "\n".join(lines)
+
+
+async def adreturn_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await _owner_only(update):
+        return
+    try:
+        frm, to, title = ad_period(" ".join(context.args or []), date.today())
+    except ValueError as e:
+        await reply_to(update, f"⚠️ {esc(e)} Try <code>/adreturn</code> (last 3 months), <code>/adreturn 1m</code>, "
+                               "<code>/adreturn 6m</code>, <code>/adreturn last</code> or <code>/adreturn 2026-10</code>.")
+        return
+    await reply_long(update, ad_report_text(frm, to, title))
 
 
 # ------------------------------------------------------------------ recurring
