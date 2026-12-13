@@ -39,6 +39,7 @@ FIELDS = {
     "expense": [
         ("amount", "Amount", "money"),
         ("category", "Category", "text"),
+        ("platform", "Ad platform", "platform"),
         ("note", "Note", "text_opt"),
         ("expense_date", "Date", "date"),
     ],
@@ -107,6 +108,7 @@ def _summary(kind: str, row) -> str:
             f"✏️ <b>Editing expense #{row['id']}</b>", "",
             f"<b>Amount:</b> {money(row['amount'])}",
             f"<b>Category:</b> {_show(row['category'])}",
+            f"<b>Ad platform:</b> {_show(row.get('platform'))}",
             f"<b>Note:</b> {_show(row.get('note'))}",
             f"<b>Date:</b> {_show(row['expense_date'])}" + ("   🔁 added automatically each month" if row.get("recurring_id") else ""),
             "", "Tap the field you want to change:",
@@ -275,7 +277,8 @@ def _prompt_for(kind: str, column: str, row) -> tuple:
         text += "Send their Instagram username (like @alice.shop), or tap Clear to remove it:"
         rows.append([InlineKeyboardButton("🗑 Clear", callback_data="ed:clear")])
     elif vtype == "platform":
-        text += "Tap where they bought from, or type another platform name:"
+        text += ("Tap the platform whose customers this ad brings in, or type another name:" if kind == "expense"
+                 else "Tap where they bought from, or type another platform name:")
         rows.append([
             InlineKeyboardButton("📱 WhatsApp", callback_data="ed:v:wa"),
             InlineKeyboardButton("✈️ Telegram", callback_data="ed:v:tg"),
@@ -560,7 +563,7 @@ async def _apply(update: Update, context: ContextTypes.DEFAULT_TYPE, changes: di
     resync_sheets_in_background()
     column = "tg_username" if ("tg_id" in changes or "tg_username" in changes) else next(iter(changes))
     label, _ = _field_info(kind, column)
-    if column == "platform" and changes.get("platform"):
+    if column == "platform" and changes.get("platform") and kind != "expense":
         target = _missing_contact_field(new_row)
         if target:
             st["field"] = target
