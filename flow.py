@@ -26,6 +26,7 @@ from telegram.ext import (
 
 import alerts
 import compensation
+import costs
 import db
 import tgsync
 from config import MIN_MARGIN_PCT, REMINDER_DAYS_BEFORE
@@ -36,6 +37,7 @@ from helpers import (
     esc,
     is_lifetime_duration,
     is_owner,
+    looks_like_ad,
     money,
     normalize_ig_username,
     normalize_phone,
@@ -632,6 +634,16 @@ def _sub_summary(d: dict) -> str:
     return "\n".join(lines + _money_lines(d))
 
 
+def _check_cost(kind: str, entry_id: int) -> None:
+    """Did what we pay for this go up since last time? Queued, and sent to the owner right after the confirmation."""
+    try:
+        alert = costs.detect(kind, entry_id)
+        if alert:
+            costs.queue(alert)
+    except Exception:
+        logger.exception("Cost check failed -- the entry itself was saved")
+
+
 def _save_sale(update: Update, d: dict) -> str:
     sold = _net(d)
     sale_id, profit = db.add_sale(
@@ -642,6 +654,7 @@ def _save_sale(update: Update, d: dict) -> str:
         platform=d.get("platform"), ig_username=d.get("ig_username"), phone=d.get("phone"),
     )
     linked = db.link_customer_tg(d.get("customer"), d.get("tg_id"), d.get("tg_username"))
+    _check_cost("sale", sale_id)
     push_new_to_sheets("sale", sale_id)
     msg = f"✅ <b>Sale #{sale_id} saved!</b>\nProfit: <b>{money(profit)}</b>"
     if linked:
@@ -662,6 +675,7 @@ def _save_sub(update: Update, d: dict) -> str:
         tg_id=d.get("tg_id"), platform=d.get("platform"), ig_username=d.get("ig_username"),
     )
     linked = db.link_customer_tg(d.get("customer"), d.get("tg_id"), d.get("tg_username"))
+    _check_cost("sub", sub_id)
     push_new_to_sheets("sub", sub_id)
     converted = None
     if d.get("trial_id") and db.set_trial_status(d["trial_id"], "converted", sub_id):
@@ -985,6 +999,47 @@ def s_exp_category() -> Step:
     )
 
 
+def s_exp_platform() -> Step:
+    """Only asked for ad-like categories: which platform do the customers from this ad end up buying on?"""
+    names = {"wa": "WhatsApp", "tg": "Telegram", "ig": "Instagram"}
+
+    def guess(d):
+        text = (d.get("exp_category") or "").lower()
+        return next((n for n in ("WhatsApp", "Telegram", "Instagram") if n.lower() in text), None)
+
+    def buttons(d):
+        extras = [p for p in db.platforms_in_use() if p not in names.values() and p.lower() not in {n.lower() for n in names.values()}][:4]
+        _opts(d, "exp_platform", extras)
+        rows = []
+        g = guess(d)
+        if g:
+            rows.append([(f"✅ {g} (from the category)", "guess")])
+        rows.append([("📱 WhatsApp", "wa"), ("✈️ Telegram", "tg"), ("📸 Instagram", "ig")])
+        if extras:
+            rows += _chunk([(p[:20], f"x{i}") for i, p in enumerate(extras)])
+        rows.append([("🌐 Other (type it)", "other"), ("⏭ Not for one platform", "skip")])
+        return rows
+
+    def pick(token, d):
+        if token == "other":
+            return Stay("✏️ Type the platform name (e.g. Facebook):")
+        if token == "skip":
+            return None
+        if token == "guess":
+            return guess(d)
+        if token.startswith("x"):
+            return d["_opts"]["exp_platform"][int(token[1:])]
+        return names[token]
+
+    return Step(
+        "exp_platform",
+        lambda d: "📣 Which platform do customers from this ad end up buying on?\n"
+                  "I'll then show what the ad brought in — /adreturn. Tap “Not for one platform” to skip.",
+        parse=lambda t, d: normalize_platform(t), buttons=buttons, pick=pick,
+        when=lambda d: looks_like_ad(d.get("exp_category")),
+    )
+
+
 def s_exp_note() -> Step:
     return Step(
         "exp_note",
@@ -1027,6 +1082,8 @@ def _exp_summary(d: dict) -> str:
     lines = ["🔎 <b>Review Expense</b>", "",
              f"💸 Amount: <b>{money(d['exp_amount'])}</b>",
              f"🏷 Category: {esc(d['exp_category'])}"]
+    if d.get("exp_platform"):
+        lines.append(f"📣 Ad platform: {esc(d['exp_platform'])}")
     if d.get("exp_note"):
         lines.append(f"📝 Note: {esc(d['exp_note'])}")
     lines.append(f"📅 Date: {d['exp_date'].isoformat()}")
@@ -1052,10 +1109,11 @@ def _dup_expense(update: Update, d: dict) -> Optional[str]:
 def _save_expense(update: Update, d: dict) -> str:
     amount, category, note, day = d["exp_amount"], d["exp_category"], d.get("exp_note"), d["exp_date"]
     by = display_name(update)
+    platform = d.get("exp_platform")
     recurring_id = None
     if d.get("exp_repeat"):
-        recurring_id = db.add_recurring(amount, category, note, day.day, day.strftime("%Y-%m"), by)
-    expense_id = db.add_expense(amount, category, note, day, by, recurring_id)
+        recurring_id = db.add_recurring(amount, category, note, day.day, day.strftime("%Y-%m"), by, platform)
+    expense_id = db.add_expense(amount, category, note, day, by, recurring_id, platform)
     msg = f"✅ <b>Expense #{expense_id} saved</b> — {money(amount)} ({esc(category)}, {day.isoformat()})."
     if recurring_id:
         msg += (f"\n🔁 It repeats on day {day.day} of every month and will be added for you"
@@ -1103,7 +1161,7 @@ FLOWS = {
     ),
     "expense": Flow(
         "expense", "Expense", "💸",
-        [s_exp_amount(), s_exp_category(), s_exp_note(), s_exp_date(), s_exp_repeat()],
+        [s_exp_amount(), s_exp_category(), s_exp_platform(), s_exp_note(), s_exp_date(), s_exp_repeat()],
         _exp_summary, _save_expense, owner_only=True, dup_check=_dup_expense,
         owner_message="💸 Expenses can only be added by the owner (they include things like salaries).",
     ),
@@ -1376,6 +1434,7 @@ async def flow_confirm(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 result = flow.save(update, d)
         except Exception as e:
             logger.exception("Saving %s failed", kind)
+            costs.clear_pending()
             await alerts.report(e, f"Saving: {flow.title}", update)
             await reply_to(update, "❌ Couldn't save that — nothing was recorded. Please tap Confirm again, "
                                    "or Cancel and retry. (The owner has been alerted.)")
@@ -1383,6 +1442,11 @@ async def flow_confirm(update: Update, context: ContextTypes.DEFAULT_TYPE):
         message, markup = result if isinstance(result, tuple) else (result, None)
         d.clear()  # clear BEFORE replying so a failed send can never lead to a duplicate save
         await reply_to(update, message, reply_markup=markup)
+        try:
+            await costs.send_pending(context.bot)
+        except Exception as e:
+            costs.clear_pending()
+            await alerts.report(e, "Cost-change alert")
         return ConversationHandler.END
     if action == "review":
         await reply_to(update, flow.summary(d), reply_markup=_confirm_keyboard(kind))
