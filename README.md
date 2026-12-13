@@ -333,3 +333,7 @@ Tabs created: **Sales**, **Subscriptions** (with Seller, Supplier, Amount Paid a
 ## Tests
 
 `tests/` runs the real bot code against a throw-away embedded PostgreSQL with Telegram faked — see `tests/README.md`. Run `python -m tests.run_all` before deploying.
+
+## Updating the bot safely
+
+Each release changes several files that depend on each other (for example `flow.py` calls functions in `tgsync.py`). **Always copy the whole release, not just some files** — the easiest way is to replace the entire folder with the release zip. If files from different releases get mixed, the bot notices at start-up (`selfcheck.py` reads the files and checks that everything one file uses really exists in the other), logs exactly which file is out of date, messages the owner, and refuses to start instead of failing later in front of a customer. `SKIP_SELFCHECK=1` bypasses it.
