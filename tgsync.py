@@ -44,9 +44,12 @@ async def track_user(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if not user or user.is_bot or (chat and chat.type != "private"):
             return
         changed = False
-        uname = (user.username or "").lower()
+        uname = (user.username or "").lstrip("@").lower() or None
+        # Keep a lightweight record of users who have actually interacted with the bot.
+        # Telegram's Bot API cannot resolve arbitrary private usernames to numeric IDs.
+        db.note_tg_seen(user.id, uname, getattr(user, "first_name", None))
         if uname and uname in _pending_set():
-            rows = db.set_tg_id_for_username(uname, user.id)  # assumed db helper, see note
+            rows = db.set_tg_id_for_username(uname, user.id)
             changed = bool(rows)
         if user.id in set(db.tg_ids_to_check()):
             rows = db.set_tg_username_for_id(user.id, user.username or None)
@@ -77,6 +80,64 @@ async def lookup(bot, tg_id: int):
             return UNREACHABLE, None
         return OK, (chat.username or None)
     return ERROR, None
+
+
+async def resolve_contact(bot, tg_id=None, username=None) -> dict:
+    """Resolve a saved Telegram contact using Bot API visibility and users seen by this bot.
+
+    Try Telegram's username lookup first, then fall back to the local tg_seen index populated
+    when that person interacts with the bot. Numeric IDs are verified through getChat.
+    """
+    if tg_id is not None:
+        try:
+            numeric_id = int(tg_id)
+        except (TypeError, ValueError):
+            return {"status": ERROR, "tg_id": None, "tg_username": None}
+        status, current_username = await lookup(bot, numeric_id)
+        return {"status": status, "tg_id": numeric_id if status == OK else None,
+                "tg_username": current_username if status == OK else None}
+
+    clean = (username or "").strip().lstrip("@")
+    if not clean:
+        return {"status": ERROR, "tg_id": None, "tg_username": None}
+    # Try Telegram's username lookup first (useful when Telegram can resolve the handle).
+    # For private users this is not always supported, so fall back to users previously seen
+    # by this bot, as documented in the project README.
+    try:
+        chat = await bot.get_chat(f"@{clean}")
+        if getattr(chat, "type", "private") == "private":
+            numeric_id = int(chat.id)
+            return {"status": OK, "tg_id": numeric_id,
+                    "tg_username": getattr(chat, "username", None) or clean}
+        return {"status": UNREACHABLE, "tg_id": None, "tg_username": clean}
+    except RetryAfter as e:
+        try:
+            await asyncio.sleep(min(float(e.retry_after) + 1, 30))
+            chat = await bot.get_chat(f"@{clean}")
+            if getattr(chat, "type", "private") == "private":
+                return {"status": OK, "tg_id": int(chat.id),
+                        "tg_username": getattr(chat, "username", None) or clean}
+            return {"status": UNREACHABLE, "tg_id": None, "tg_username": clean}
+        except (BadRequest, Forbidden):
+            pass
+        except TelegramError:
+            logger.exception("Telegram username lookup failed for @%s", clean)
+            return {"status": ERROR, "tg_id": None, "tg_username": clean}
+    except (BadRequest, Forbidden):
+        pass
+    except TelegramError:
+        logger.exception("Telegram username lookup failed for @%s", clean)
+        return {"status": ERROR, "tg_id": None, "tg_username": clean}
+
+    seen = db.tg_seen_by_username(clean)
+    if not seen:
+        return {"status": UNREACHABLE, "tg_id": None, "tg_username": clean}
+    numeric_id = seen["tg_id"] if hasattr(seen, "keys") else seen[0]
+    status, current_username = await lookup(bot, int(numeric_id))
+    if status != OK:
+        return {"status": status, "tg_id": None, "tg_username": clean}
+    # The user may have changed their username since the cached observation.
+    return {"status": OK, "tg_id": int(numeric_id), "tg_username": current_username}
 
 
 def _changes_text(changes: list, linked: list = None) -> str:
