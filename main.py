@@ -22,6 +22,7 @@ from telegram.ext import (
 import alerts
 import assign
 import compensation
+import costs
 import db
 import editentry
 import finance
@@ -73,7 +74,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "<b>Money owed &amp; renewals</b>\n"
         "🔴 /dues · 💰 /receive · ⏳ /expiring · 🔁 /renew · 📞 /setphone\n"
         "🧪 /trials · 🛠 /compensate (add days after an outage) · /compensations\n"
-        "💸 /expense · /expenses · 📅 /month (net profit) · 🔁 /recurring  (owner)\n\n"
+        "💸 /expense · /expenses · 📅 /month (net profit) · 🔁 /recurring · 📣 /adreturn · 💹 /costs  (owner)\n\n"
         "<b>Reports</b>\n"
         "☀️ /summary · 📊 /stats · 📅 /monthly · 🏆 /top · 📈 /abc · ♻️ /renewal · 🏭 /suppliers\n"
         "👤 /customer &lt;name&gt; · 🔍 /search &lt;keyword&gt;\n\n"
@@ -628,7 +629,7 @@ async def export_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await reply_document_to(
                 update,
                 document=InputFile(io.BytesIO(_rows_to_csv_bytes(
-                    expenses, ["id", "expense_date", "category", "amount", "note", "recurring_id", "logged_by"])),
+                    expenses, ["id", "expense_date", "category", "platform", "amount", "note", "recurring_id", "logged_by"])),
                     filename="expenses_export.csv"),
                 caption="💸 Expenses export",
             )
@@ -1225,6 +1226,8 @@ COMMAND_MENU = [
     ("expense", "Log an expense (owner)"),
     ("expenses", "This month's expenses (owner)"),
     ("month", "Month-end profit report (owner)"),
+    ("adreturn", "What your ads brought in (owner)"),
+    ("costs", "Supplier cost changes (owner)"),
     ("recurring", "Monthly recurring expenses (owner)"),
     ("customer", "A customer's history"),
     ("search", "Search sales & subscriptions"),
@@ -1318,6 +1321,9 @@ def build_app() -> Application:
     app.add_handler(CommandHandler("syncsheets", syncsheets_cmd))
     app.add_handler(CommandHandler("syncusernames", syncusernames_cmd))
     app.add_handler(CommandHandler("month", finance.month_cmd))
+    app.add_handler(CommandHandler("adreturn", finance.adreturn_cmd))
+    app.add_handler(CommandHandler("costs", costs.costs_cmd))
+    app.add_handler(CallbackQueryHandler(costs.update_cost_button, pattern=r"^cc:upd:\d+:\d+$"))
     app.add_handler(CommandHandler("expenses", finance.expenses_cmd))
     app.add_handler(CommandHandler("delexpense", finance.delexpense_cmd))
     app.add_handler(CommandHandler("recurring", finance.recurring_cmd))
