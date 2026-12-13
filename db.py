@@ -157,6 +157,9 @@ def init_db():
                 created_at TIMESTAMPTZ DEFAULT now()
             )
         """)
+        # ad spend can be tagged with the platform whose customers the ad brings in (for /adreturn)
+        conn.execute("ALTER TABLE expenses ADD COLUMN IF NOT EXISTS platform TEXT")
+        conn.execute("ALTER TABLE recurring_expenses ADD COLUMN IF NOT EXISTS platform TEXT")
         # outage compensations: "added N days to every running subscription of <item>"
         conn.execute("""
             CREATE TABLE IF NOT EXISTS compensations (
@@ -436,7 +439,7 @@ def update_subscription(sub_id, sold_price, cost_price):
 # ---------- generic field editor (used by the /editsale and /editsub screens) ----------
 
 _EDITABLE = {
-    "expense": ("expenses", {"amount", "category", "note", "expense_date"}),
+    "expense": ("expenses", {"amount", "category", "note", "expense_date", "platform"}),
     "sale": ("sales", {
         "item", "customer", "sale_date", "sold_price", "cost_price", "discount",
         "payment_method", "amount_paid", "seller", "supplier", "tg_username", "tg_id",
@@ -1409,12 +1412,12 @@ def trial_stats(since_iso: str) -> dict:
 
 # ---------- expenses ----------
 
-def add_expense(amount: float, category: str, note, day: date, logged_by, recurring_id=None) -> int:
+def add_expense(amount: float, category: str, note, day: date, logged_by, recurring_id=None, platform=None) -> int:
     with get_conn() as conn:
         row = conn.execute(
-            "INSERT INTO expenses (expense_date, amount, category, note, logged_by, recurring_id) "
-            "VALUES (%s, %s, %s, %s, %s, %s) RETURNING id",
-            (day.isoformat(), amount, category, note, logged_by, recurring_id),
+            "INSERT INTO expenses (expense_date, amount, category, note, logged_by, recurring_id, platform) "
+            "VALUES (%s, %s, %s, %s, %s, %s, %s) RETURNING id",
+            (day.isoformat(), amount, category, note, logged_by, recurring_id, platform),
         ).fetchone()
         conn.commit()
     return row["id"]
@@ -1464,12 +1467,13 @@ def expense_categories(limit: int = 6) -> list:
     return [r["category"] for r in rows]
 
 
-def add_recurring(amount: float, category: str, note, day_of_month: int, last_month: str, logged_by) -> int:
+def add_recurring(amount: float, category: str, note, day_of_month: int, last_month: str, logged_by,
+                  platform=None) -> int:
     with get_conn() as conn:
         row = conn.execute(
-            "INSERT INTO recurring_expenses (amount, category, note, day_of_month, last_month, logged_by) "
-            "VALUES (%s, %s, %s, %s, %s, %s) RETURNING id",
-            (amount, category, note, day_of_month, last_month, logged_by),
+            "INSERT INTO recurring_expenses (amount, category, note, day_of_month, last_month, logged_by, platform) "
+            "VALUES (%s, %s, %s, %s, %s, %s, %s) RETURNING id",
+            (amount, category, note, day_of_month, last_month, logged_by, platform),
         ).fetchone()
         conn.commit()
     return row["id"]
@@ -1511,9 +1515,9 @@ def post_due_recurring(today: date) -> list:
             if today < due:
                 continue
             row = conn.execute(
-                "INSERT INTO expenses (expense_date, amount, category, note, logged_by, recurring_id) "
-                "VALUES (%s, %s, %s, %s, %s, %s) RETURNING id",
-                (due.isoformat(), t["amount"], t["category"], t["note"], t["logged_by"], t["id"]),
+                "INSERT INTO expenses (expense_date, amount, category, note, logged_by, recurring_id, platform) "
+                "VALUES (%s, %s, %s, %s, %s, %s, %s) RETURNING id",
+                (due.isoformat(), t["amount"], t["category"], t["note"], t["logged_by"], t["id"], t["platform"]),
             ).fetchone()
             conn.execute("UPDATE recurring_expenses SET last_month=%s WHERE id=%s", (ym, t["id"]))
             created.append({"id": row["id"], "amount": t["amount"], "category": t["category"],
@@ -1563,6 +1567,108 @@ def month_report(year_month: str) -> dict:
         "net_profit": net,
         "has_data": bool(s["n"] or u["n"] or cats or t["n"]),
     }
+
+
+# ---------- ad return (what each platform's ads brought in) ----------
+
+def platforms_in_use(limit: int = 8) -> list:
+    """Platform names you already use on sales, subscriptions or ads, most used first (one spelling each)."""
+    with get_conn() as conn:
+        rows = conn.execute(
+            "SELECT MIN(platform) AS platform, COUNT(*) AS n FROM ("
+            " SELECT platform FROM sales WHERE COALESCE(platform,'') <> '' "
+            " UNION ALL SELECT platform FROM subscriptions WHERE COALESCE(platform,'') <> '' "
+            " UNION ALL SELECT platform FROM expenses WHERE COALESCE(platform,'') <> ''"
+            ") t GROUP BY LOWER(platform) ORDER BY n DESC, 1 LIMIT %s", (limit,),
+        ).fetchall()
+    return [r["platform"] for r in rows]
+
+
+def ad_report(from_ym: str, to_ym: str) -> dict:
+    """
+    Ad spend vs what was sold, per platform, for the months from_ym..to_ym ('YYYY-MM', inclusive).
+      spend:         expenses tagged with a platform
+      sales:         sales + subscriptions bought on that platform (revenue, gross profit, how many)
+      new_customers: named customers whose FIRST purchase ever was in this period, by the platform of that purchase
+    Also returns what couldn't be matched: untagged expenses (the caller picks out the ad-like ones) and
+    sales/subscriptions with no platform recorded.
+    """
+    span = (from_ym, to_ym)
+    with get_conn() as conn:
+        spend = conn.execute(
+            "SELECT MIN(platform) AS name, LOWER(platform) AS p, SUM(amount) AS spend, COUNT(*) AS n FROM expenses "
+            "WHERE COALESCE(platform,'') <> '' AND LEFT(expense_date,7) BETWEEN %s AND %s GROUP BY LOWER(platform)", span,
+        ).fetchall()
+        sold = {}
+        for table, datecol in (("sales", "sale_date"), ("subscriptions", "start_date")):
+            for r in conn.execute(
+                f"SELECT MIN(platform) AS name, LOWER(platform) AS p, COUNT(*) AS n, COALESCE(SUM(sold_price),0) AS revenue, "
+                f"COALESCE(SUM(profit),0) AS profit FROM {table} WHERE COALESCE(platform,'') <> '' "
+                f"AND LEFT({datecol},7) BETWEEN %s AND %s GROUP BY LOWER(platform)", span,
+            ).fetchall():
+                e = sold.setdefault(r["p"], {"name": r["name"], "n": 0, "revenue": 0.0, "profit": 0.0})
+                e["n"] += r["n"]; e["revenue"] += r["revenue"]; e["profit"] += r["profit"]
+        newc = conn.execute(
+            "WITH purchases AS ("
+            " SELECT LOWER(customer) AS c, sale_date AS d, platform, 0 AS k, id FROM sales WHERE COALESCE(customer,'') <> '' "
+            " UNION ALL "
+            " SELECT LOWER(customer), start_date, platform, 1, id FROM subscriptions WHERE COALESCE(customer,'') <> ''"
+            "), firsts AS (SELECT DISTINCT ON (c) c, d, platform FROM purchases ORDER BY c, d, k, id) "
+            "SELECT LOWER(platform) AS p, COUNT(*) AS n FROM firsts "
+            "WHERE LEFT(d,7) BETWEEN %s AND %s AND COALESCE(platform,'') <> '' GROUP BY LOWER(platform)", span,
+        ).fetchall()
+        untagged = conn.execute(
+            "SELECT category, amount FROM expenses WHERE COALESCE(platform,'') = '' AND LEFT(expense_date,7) BETWEEN %s AND %s",
+            span,
+        ).fetchall()
+        no_platform = {"n": 0, "revenue": 0.0}
+        for table, datecol in (("sales", "sale_date"), ("subscriptions", "start_date")):
+            r = conn.execute(
+                f"SELECT COUNT(*) AS n, COALESCE(SUM(sold_price),0) AS revenue FROM {table} "
+                f"WHERE COALESCE(platform,'') = '' AND LEFT({datecol},7) BETWEEN %s AND %s", span,
+            ).fetchone()
+            no_platform["n"] += r["n"]; no_platform["revenue"] += r["revenue"]
+    return {
+        "spend": {r["p"]: {"name": r["name"], "spend": r["spend"], "n": r["n"]} for r in spend},
+        "sold": sold,
+        "new_customers": {r["p"]: r["n"] for r in newc},
+        "untagged": [(r["category"], r["amount"]) for r in untagged],
+        "no_platform": no_platform,
+    }
+
+
+# ---------- supplier cost history (cost-creep alerts) ----------
+
+def cost_rows(item=None) -> list:
+    """
+    Every sale and subscription as a comparable cost data point:
+    {kind, id, item, supplier, date, cost, sold, term_days}  (term_days is None for one-time sales).
+    """
+    where, params = "", []
+    if item is not None:
+        where, params = " WHERE LOWER(item) = LOWER(%s)", [item]
+    with get_conn() as conn:
+        sales_rows = conn.execute(
+            "SELECT 'sale' AS kind, id, item, supplier, sale_date AS date, cost_price AS cost, sold_price AS sold, "
+            f"NULL::int AS term_days FROM sales{where}", params,
+        ).fetchall()
+        sub_rows = conn.execute(
+            "SELECT 'sub' AS kind, id, item, supplier, start_date AS date, cost_price AS cost, sold_price AS sold, "
+            f"(end_date::date - start_date::date) AS term_days FROM subscriptions{where}", params,
+        ).fetchall()
+    return [dict(r) for r in list(sales_rows) + list(sub_rows)]
+
+
+def get_cost_row(kind: str, entry_id: int):
+    return next((r for r in cost_rows() if r["kind"] == kind and r["id"] == entry_id), None)
+
+
+def update_product_cost(product_id: int, cost: float):
+    """Sets a saved product's default cost. Returns the updated product, or None if it doesn't exist."""
+    with get_conn() as conn:
+        row = conn.execute("UPDATE products SET default_cost=%s WHERE id=%s RETURNING *", (cost, product_id)).fetchone()
+        conn.commit()
+        return row
 
 
 # ---------- outage compensation ----------
