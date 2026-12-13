@@ -40,7 +40,7 @@ import telegram.ext as te            # noqa: E402
 from telegram import CallbackQuery, Chat, Message, MessageEntity, Update, User   # noqa: E402
 from telegram.error import BadRequest, Forbidden, TelegramError                   # noqa: E402
 
-import alerts, assign, compensation, db, editentry, finance, flow, helpers, main, sheets, tgsync, trials   # noqa: E402,F401
+import alerts, assign, compensation, costs, db, editentry, finance, flow, helpers, main, sheets, tgsync, trials   # noqa: E402,F401
 
 # ----------------------------------------------------------------- fake Telegram
 async def _noinit(self):
@@ -101,7 +101,7 @@ async def _fake_reply_text(self, text, **kw):
 te.ExtBot.get_chat = _fake_get_chat
 te.ExtBot.send_message = _fake_send_message
 telegram.Message.reply_text = _fake_reply_text
-for _m in (editentry, helpers, main, flow, compensation, trials, assign, finance):
+for _m in (editentry, helpers, main, flow, compensation, trials, assign, finance, costs):
     if hasattr(_m, "reply_to"):
         _m.reply_to = _fake_reply
     if hasattr(_m, "ack"):
