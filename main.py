@@ -3,6 +3,8 @@ import csv
 import io
 import json
 import logging
+import os
+import sys
 from datetime import date, timedelta, time as dtime
 
 from telegram import (
@@ -27,6 +29,7 @@ import db
 import editentry
 import finance
 import flow
+import selfcheck
 import sheets
 import tgsync
 import trials
@@ -1384,6 +1387,13 @@ def build_app() -> Application:
 
 
 def main():
+    if os.environ.get("SKIP_SELFCHECK") != "1":
+        problems = selfcheck.check()
+        if problems:   # e.g. a new flow.py deployed next to an old tgsync.py: say so now, not when a customer hits it
+            text = selfcheck.explain(problems)
+            logger.critical(text)
+            alerts.report_sync(RuntimeError(text), "Start-up check: files from different releases", force=True)
+            sys.exit(1)
     try:
         db.init_db()
         app = build_app()
