@@ -1121,6 +1121,17 @@ def link_id_by_username(tg_id: int, username: str) -> list:
     return customers
 
 
+def set_tg_id_for_username(username: str, tg_id: int) -> list:
+    """Link every saved @username without a numeric ID to the Telegram user who contacted the bot.
+
+    Returns customer names for the entries updated, matching the tracking caller's expectations.
+    """
+    clean = (username or "").strip().lstrip("@")
+    if not clean or not tg_id:
+        return []
+    return link_id_by_username(int(tg_id), clean)
+
+
 def tg_ids_to_check() -> list:
     """Every distinct Telegram ID saved on any sale or subscription."""
     with get_conn() as conn:
