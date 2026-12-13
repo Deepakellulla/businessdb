@@ -207,6 +207,14 @@ def whatsapp_link(phone: str, customer: str, item: str, end_date: str) -> str:
     return f"https://wa.me/{phone}?text={quote(text)}"
 
 
+_AD_WORDS = re.compile(r"\b(ads?|adverts?|advertis\w*|adwords|marketing|promo\w*|campaigns?|boost\w*|sponsor\w*)\b", re.IGNORECASE)
+
+
+def looks_like_ad(category) -> bool:
+    """'Ads', 'Instagram ads', 'Facebook advertising', 'Marketing' -> True;  'Salary', 'Broadband' -> False."""
+    return bool(category and _AD_WORDS.search(category))
+
+
 def whatsapp_text_link(phone: str, text: str) -> str:
     """wa.me link that opens WhatsApp with this exact message typed out."""
     return f"https://wa.me/{phone}?text={quote(text)}"
