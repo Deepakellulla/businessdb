@@ -160,6 +160,29 @@ def init_db():
         # ad spend can be tagged with the platform whose customers the ad brings in (for /adreturn)
         conn.execute("ALTER TABLE expenses ADD COLUMN IF NOT EXISTS platform TEXT")
         conn.execute("ALTER TABLE recurring_expenses ADD COLUMN IF NOT EXISTS platform TEXT")
+        # the owner's personal spending: separate tables, never part of business profit
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS personal_spends (
+                id SERIAL PRIMARY KEY,
+                spend_date TEXT NOT NULL,
+                amount DOUBLE PRECISION NOT NULL,
+                category TEXT NOT NULL,
+                note TEXT
+            )
+        """)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS personal_budgets (
+                category TEXT PRIMARY KEY,
+                amount DOUBLE PRECISION NOT NULL
+            )
+        """)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS personal_goals (
+                name TEXT PRIMARY KEY,
+                target DOUBLE PRECISION NOT NULL,
+                saved DOUBLE PRECISION NOT NULL DEFAULT 0
+            )
+        """)
         # outage compensations: "added N days to every running subscription of <item>"
         conn.execute("""
             CREATE TABLE IF NOT EXISTS compensations (
@@ -2016,3 +2039,107 @@ def assign_customer_unassigned(kind: str, customer: str, seller: str, exclude_id
         ids = sorted(r["id"] for r in cur.fetchall())
         conn.commit()
     return ids
+
+
+# ---------- personal spending ----------
+def add_personal_spend(spend_date, amount, category, note):
+    with get_conn() as conn:
+        row = conn.execute("INSERT INTO personal_spends (spend_date, amount, category, note) "
+                           "VALUES (%s, %s, %s, %s) RETURNING id", (spend_date, amount, category, note)).fetchone()
+        conn.commit()
+    return row["id"]
+
+
+def list_personal_spends(ym):
+    with get_conn() as conn:
+        return conn.execute("SELECT * FROM personal_spends WHERE LEFT(spend_date, 7) = %s "
+                            "ORDER BY spend_date DESC, id DESC", (ym,)).fetchall()
+
+
+def delete_personal_spend(spend_id):
+    with get_conn() as conn:
+        row = conn.execute("DELETE FROM personal_spends WHERE id = %s RETURNING id", (spend_id,)).fetchone()
+        conn.commit()
+    return row is not None
+
+
+def personal_budgets():
+    with get_conn() as conn:
+        rows = conn.execute("SELECT * FROM personal_budgets ORDER BY category").fetchall()
+    return {r["category"]: r["amount"] for r in rows}
+
+
+def set_personal_budget(category, amount):
+    with get_conn() as conn:
+        if amount:
+            conn.execute("INSERT INTO personal_budgets (category, amount) VALUES (%s, %s) "
+                         "ON CONFLICT (category) DO UPDATE SET amount = EXCLUDED.amount", (category, amount))
+        else:
+            conn.execute("DELETE FROM personal_budgets WHERE category = %s", (category,))
+        conn.commit()
+
+
+def personal_backup():
+    with get_conn() as conn:
+        rows = conn.execute("SELECT * FROM personal_spends ORDER BY id").fetchall()
+    return {"personal_spends": [dict(r) for r in rows], "personal_budgets": personal_budgets(),
+            "personal_goals": list(personal_goals().values())}
+
+
+def personal_spends_between(first, last):
+    with get_conn() as conn:
+        return conn.execute("SELECT * FROM personal_spends WHERE spend_date BETWEEN %s AND %s",
+                            (first, last)).fetchall()
+
+
+def personal_goals():
+    with get_conn() as conn:
+        rows = conn.execute("SELECT * FROM personal_goals ORDER BY name").fetchall()
+    return {r["name"]: dict(r) for r in rows}
+
+
+def set_personal_goal(name, target):
+    with get_conn() as conn:
+        if target:
+            conn.execute("INSERT INTO personal_goals (name, target) VALUES (%s, %s) "
+                         "ON CONFLICT (name) DO UPDATE SET target = EXCLUDED.target", (name, target))
+        else:
+            conn.execute("DELETE FROM personal_goals WHERE name = %s", (name,))
+        conn.commit()
+
+
+def add_personal_saving(name, amount):
+    with get_conn() as conn:
+        row = conn.execute("UPDATE personal_goals SET saved = saved + %s WHERE name = %s RETURNING name",
+                           (amount, name)).fetchone()
+        conn.commit()
+    return row is not None
+
+
+def get_setting_value(key):
+    with get_conn() as conn:
+        row = conn.execute("SELECT value FROM settings WHERE key=%s", (key,)).fetchone()
+    return row["value"] if row else None
+
+
+def set_setting_value(key, value):
+    with get_conn() as conn:
+        conn.execute("INSERT INTO settings (key, value) VALUES (%s, %s) "
+                     "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value", (key, value))
+        conn.commit()
+
+
+def first_personal_spend_date():
+    with get_conn() as conn:
+        return conn.execute("SELECT MIN(spend_date) AS d FROM personal_spends").fetchone()["d"]
+
+
+def lapsed_subscriptions(today):
+    """Customer + item pairs whose latest subscription has ended and was never renewed or bought again."""
+    latest = {}
+    for r in all_subscriptions():
+        key = ((r["customer"] or "").strip().lower(), (r["item"] or "").strip().lower())
+        if key not in latest or r["end_date"] > latest[key]["end_date"]:
+            latest[key] = r
+    rows = [dict(r) for r in latest.values() if r["end_date"] < today.isoformat() and not r.get("renewed_to")]
+    return sorted(rows, key=lambda r: r["end_date"], reverse=True)
