@@ -186,6 +186,28 @@ Log what you spend, and at month-end see how much profit you actually kept.
 
 **Owner only:** all of this — including the expense lines in `/summary` and `/monthly` — is hidden from staff, because expenses include things like salaries. `FINANCE_HOUR`/`FINANCE_MINUTE` (default 07:30) set when recurring expenses are added and the monthly report is sent; `-1` turns that job off.
 
+## Personal spending (owner only)
+
+Kept apart from business expenses, so it never changes net profit.
+
+- `/spend 250 food chai` logs a spend (amount, one-word category, optional note)
+- `/budget food 5000` sets a monthly limit, `0` removes it; you are warned from 80%
+- `/myspends` or `/myspends last` shows totals and what is left
+- `/delspend 12` deletes a wrong entry
+- `/spend 250` shows category buttons; with a limit set you also see a safe amount per day
+- A reminder at 21:00 if nothing was logged that day (`SPEND_REMINDER_HOUR`)
+- `/week` compares the last 7 days with the 7 before; it is also sent on Sundays
+- `/goal phone 20000`, `/save phone 500`, `/goals` track savings goals
+
+- `/streak` counts days with no "want" spending; `/wants eatingout shopping` chooses the wants
+- `/myreport [month]` sends a chart against the month before (also sent on the 1st)
+
+## Never renewed, backups and deleting
+
+- `/lapsed` lists customers whose subscription ended and was never renewed, with a CSV
+- `/backup` is owner-only, and a backup is sent to the owner nightly (`BACKUP_HOUR`, default 23:30)
+- `/deletesale` and `/deletesub` are owner-only and ask before deleting; staff use `/undo`
+
 ## Ad return — what your ads actually brought in (owner only)
 
 When you log an ad expense, the bot asks **which platform the customers from that ad end up buying on**. It then matches ad spend with the sales on that platform:
