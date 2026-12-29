@@ -61,6 +61,12 @@ HEALTH_CHECK_SECONDS = int(os.getenv("HEALTH_CHECK_SECONDS", "300"))   # how oft
 FINANCE_HOUR = int(os.getenv("FINANCE_HOUR", "7"))
 FINANCE_MINUTE = int(os.getenv("FINANCE_MINUTE", "30"))
 
+# Personal spending: evening reminder (and the Sunday weekly review). -1 turns both off.
+SPEND_REMINDER_HOUR = int(os.getenv("SPEND_REMINDER_HOUR", "21"))
+
+# Nightly backup file sent to the owner, at half past this hour. -1 turns it off.
+BACKUP_HOUR = int(os.getenv("BACKUP_HOUR", "23"))
+
 # Cost-creep alert: when what you pay for a product goes up by at least this many percent compared with the
 # last time you bought it, the owner gets a message. 0 turns the alerts off.
 COST_ALERT_PCT = float(os.getenv("COST_ALERT_PCT", "10"))
