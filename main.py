@@ -28,6 +28,7 @@ import costs
 import db
 import editentry
 import finance
+import personal
 import flow
 import selfcheck
 import sheets
@@ -35,7 +36,7 @@ import tgsync
 import trials
 from config import (
     BOT_TOKEN, REMINDER_HOUR, REMINDER_MINUTE, REMINDER_DAYS_BEFORE,
-    FINANCE_HOUR, FINANCE_MINUTE, HEALTH_CHECK_SECONDS, MORNING_SUMMARY_HOUR, MORNING_SUMMARY_MINUTE, TG_SYNC_HOUR, TG_SYNC_MINUTE, TIMEZONE, TZINFO,
+    BACKUP_HOUR, SPEND_REMINDER_HOUR, FINANCE_HOUR, FINANCE_MINUTE, HEALTH_CHECK_SECONDS, MORNING_SUMMARY_HOUR, MORNING_SUMMARY_MINUTE, TG_SYNC_HOUR, TG_SYNC_MINUTE, TIMEZONE, TZINFO,
 )
 from helpers import (
     ack, display_name, esc, is_lifetime_duration, money, normalize_phone,
@@ -77,7 +78,9 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "<b>Money owed &amp; renewals</b>\n"
         "🔴 /dues · 💰 /receive · ⏳ /expiring · 🔁 /renew · 📞 /setphone\n"
         "🧪 /trials · 🛠 /compensate (add days after an outage) · /compensations\n"
-        "💸 /expense · /expenses · 📅 /month (net profit) · 🔁 /recurring · 📣 /adreturn · 💹 /costs  (owner)\n\n"
+        "💸 /expense · /expenses · 📅 /month (net profit) · 🔁 /recurring · 📣 /adreturn · 💹 /costs  (owner)\n"
+        "👛 /spend · /budget · /myspends · /delspend · /week · /goal · /save · /goals (personal, owner)\n"
+        "🔥 /streak · /wants · /myreport · 🕰 /lapsed\n\n"
         "<b>Reports</b>\n"
         "☀️ /summary · 📊 /stats · 📅 /monthly · 🏆 /top · 📈 /abc · ♻️ /renewal · 🏭 /suppliers\n"
         "👤 /customer &lt;name&gt; · 🔍 /search &lt;keyword&gt;\n\n"
@@ -234,40 +237,53 @@ async def on_error(update, context: ContextTypes.DEFAULT_TYPE):
 
 # ================= edit / delete sale =================
 
-async def deletesale_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+async def _ask_delete(update: Update, context, kind: str, command: str):
     if not await require_auth(update):
         return
-    if not context.args:
-        await reply_to(update, "Usage: <code>/deletesale &lt;id&gt;</code>")
+    if not is_owner(update):
+        await reply_to(update, "🔒 Only the owner can delete records. Use /undo for your own mistake.")
         return
     try:
-        sale_id = int(context.args[0])
-    except ValueError:
-        await reply_to(update, "ID must be a number.")
+        rid = int((context.args or [])[0])
+    except (IndexError, ValueError):
+        await reply_to(update, f"Usage: <code>/{command} &lt;id&gt;</code>")
         return
-    ok = db.delete_sale(sale_id)
-    if ok:
-        resync_sheets_in_background()
-    await reply_to(update, f"✅ Sale #{sale_id} deleted." if ok else f"No sale with ID {sale_id}.")
+    row = db.get_sale(rid) if kind == "sale" else db.get_subscription(rid)
+    if not row:
+        await reply_to(update, f"No {kind} with ID {rid}.")
+        return
+    await reply_to(update, f"Delete {kind} #{rid}: {esc(row['item'])} — {esc(row['customer'] or '-')}?",
+                   reply_markup=InlineKeyboardMarkup([[
+                       InlineKeyboardButton("🗑 Yes, delete", callback_data=f"dx:{kind}:{rid}:yes"),
+                       InlineKeyboardButton("Keep it", callback_data=f"dx:{kind}:{rid}:no")]]))
+
+
+async def deletesale_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await _ask_delete(update, context, "sale", "deletesale")
 
 
 # ================= edit / delete subscription =================
 
 async def deletesub_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await _ask_delete(update, context, "sub", "deletesub")
+
+
+async def delete_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await require_auth(update):
         return
-    if not context.args:
-        await reply_to(update, "Usage: <code>/deletesub &lt;id&gt;</code>")
+    if not is_owner(update):
+        await ack(update, "Owner only.", alert=True)
         return
-    try:
-        sub_id = int(context.args[0])
-    except ValueError:
-        await reply_to(update, "ID must be a number.")
-        return
-    ok = db.undo_subscription(sub_id)  # deletes it; if it was a one-tap renewal, reopens the original
-    if ok:
-        resync_sheets_in_background()
-    await reply_to(update, f"✅ Subscription #{sub_id} deleted." if ok else f"No subscription with ID {sub_id}.")
+    await ack(update)
+    _, kind, rid, answer = update.callback_query.data.split(":")
+    if answer != "yes":
+        text = "👍 Kept — nothing was deleted."
+    else:
+        ok = db.delete_sale(int(rid)) if kind == "sale" else db.undo_subscription(int(rid))
+        if ok:
+            resync_sheets_in_background()
+        text = f"✅ Deleted {kind} #{rid}." if ok else "That entry has already been removed."
+    await update.callback_query.edit_message_text(text)
 
 
 # ================= read-only commands =================
@@ -593,6 +609,28 @@ async def renewal_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await reply_to(update, "\n".join(lines))
 
 
+async def lapsed_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await require_auth(update):
+        return
+    rows = db.lapsed_subscriptions(date.today())
+    if not rows:
+        await reply_to(update, "🎉 Nobody to chase: every ended subscription was renewed.")
+        return
+    lines = [f"🕰 <b>Never renewed: {len(rows)}</b> (latest first)"]
+    for r in rows:
+        contacts = [str(r[k]) for k in ("phone", "tg_username", "ig_username") if r.get(k)]
+        lines.append(f"• {esc(r['customer'])} — {esc(r['item'])} (ended {r['end_date']})"
+                     + (f" · {esc(', '.join(contacts))}" if contacts else ""))
+    await reply_long(update, "\n".join(lines))
+    fields = ["customer", "item", "end_date", "sold_price", "platform", "phone", "tg_username", "ig_username"]
+    buf = io.StringIO()
+    writer = csv.DictWriter(buf, fieldnames=fields, extrasaction="ignore")
+    writer.writeheader()
+    writer.writerows(rows)
+    await reply_document_to(update, document=InputFile(io.BytesIO(buf.getvalue().encode("utf-8")),
+                                                       filename="never_renewed.csv"), caption="🕰 Never renewed")
+
+
 # ================= export & backup =================
 
 def _rows_to_csv_bytes(rows, fieldnames) -> bytes:
@@ -653,22 +691,34 @@ async def export_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await reply_to(update, "No subscriptions to export.")
 
 
+def _backup_file():
+    data = db.full_backup_dict()
+    data.update(db.personal_backup())
+    payload = json.dumps(data, indent=2, default=str).encode("utf-8")
+    caption = (f"💾 Full backup as of {date.today().isoformat()} — {len(data['sales'])} sales, "
+               f"{len(data['subscriptions'])} subscriptions, {len(data['trials'])} trials, {len(data['expenses'])} expenses")
+    return InputFile(io.BytesIO(payload), filename=f"business_backup_{date.today().isoformat()}.json"), caption
+
+
 async def backup_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await require_auth(update):
         return
-    data = db.full_backup_dict()
-    payload = json.dumps(data, indent=2, default=str).encode("utf-8")
-    await reply_document_to(
-        update,
-        document=InputFile(
-            io.BytesIO(payload),
-            filename=f"business_backup_{date.today().isoformat()}.json",
-        ),
-        caption=(
-            f"💾 Full backup as of {date.today().isoformat()} — "
-            f"{len(data['sales'])} sales, {len(data['subscriptions'])} subscriptions, {len(data['trials'])} trials, {len(data['expenses'])} expenses"
-        ),
-    )
+    if not is_owner(update):
+        await reply_to(update, "🔒 Backups are owner-only (they include salaries and other private figures).")
+        return
+    document, caption = _backup_file()
+    await reply_document_to(update, document=document, caption=caption)
+
+
+async def backup_job(context: ContextTypes.DEFAULT_TYPE):
+    owner = db.get_owner_chat_id()
+    if owner is None:
+        return
+    try:
+        document, caption = _backup_file()
+        await context.bot.send_document(int(owner), document=document, caption=caption)
+    except Exception as e:
+        await alerts.report(e, "Nightly backup")
 
 
 async def syncsheets_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1232,6 +1282,17 @@ COMMAND_MENU = [
     ("adreturn", "What your ads brought in (owner)"),
     ("costs", "Supplier cost changes (owner)"),
     ("recurring", "Monthly recurring expenses (owner)"),
+    ("spend", "Log personal spending (owner)"),
+    ("budget", "Personal monthly limits (owner)"),
+    ("myspends", "My personal spending (owner)"),
+    ("week", "My spending, last 7 days (owner)"),
+    ("goal", "Set a savings goal (owner)"),
+    ("save", "Add to a savings goal (owner)"),
+    ("goals", "My savings goals (owner)"),
+    ("lapsed", "Customers who never renewed"),
+    ("streak", "My no-spend streak (owner)"),
+    ("wants", "Which categories are wants (owner)"),
+    ("myreport", "Monthly spending chart (owner)"),
     ("customer", "A customer's history"),
     ("search", "Search sales & subscriptions"),
     ("top", "Top customers, products & sellers"),
@@ -1330,6 +1391,15 @@ def build_app() -> Application:
     app.add_handler(CommandHandler("expenses", finance.expenses_cmd))
     app.add_handler(CommandHandler("delexpense", finance.delexpense_cmd))
     app.add_handler(CommandHandler("recurring", finance.recurring_cmd))
+    app.add_handler(CommandHandler("spend", personal.spend_cmd))
+    app.add_handler(CommandHandler("budget", personal.budget_cmd))
+    app.add_handler(CommandHandler("myspends", personal.myspends_cmd))
+    app.add_handler(CommandHandler("delspend", personal.delspend_cmd))
+    app.add_handler(CommandHandler("week", personal.week_cmd))
+    app.add_handler(CommandHandler("goal", personal.goal_cmd))
+    app.add_handler(CommandHandler("save", personal.save_cmd))
+    app.add_handler(CommandHandler("goals", personal.goals_cmd))
+    app.add_handler(CallbackQueryHandler(personal.spend_button, pattern=r"^ps:"))
     app.add_handler(CallbackQueryHandler(finance.month_button, pattern=r"^mo:\d{4}-\d{2}$"))
     app.add_handler(CallbackQueryHandler(finance.month_expenses_button, pattern=r"^mx:\d{4}-\d{2}$"))
     app.add_handler(CallbackQueryHandler(finance.expense_button, pattern=r"^ex:(del:\d+|yes:\d+|no)$"))
@@ -1341,6 +1411,11 @@ def build_app() -> Application:
     app.add_handler(CommandHandler("testalert", testalert_cmd))
     app.add_handler(CommandHandler("deletesale", deletesale_cmd))
     app.add_handler(CommandHandler("deletesub", deletesub_cmd))
+    app.add_handler(CallbackQueryHandler(delete_button, pattern=r"^dx:(sale|sub):\d+:(yes|no)$"))
+    app.add_handler(CommandHandler("lapsed", lapsed_cmd))
+    app.add_handler(CommandHandler("streak", personal.streak_cmd))
+    app.add_handler(CommandHandler("wants", personal.wants_cmd))
+    app.add_handler(CommandHandler("myreport", personal.report_cmd))
 
     # one-tap buttons
     app.add_handler(CallbackQueryHandler(renew_button, pattern=r"^renew:\d+:(paid|due)$"))
@@ -1371,6 +1446,10 @@ def build_app() -> Application:
         app.job_queue.run_daily(
             finance.daily_job, time=dtime(hour=FINANCE_HOUR, minute=FINANCE_MINUTE, tzinfo=TZINFO),
         )
+    if SPEND_REMINDER_HOUR >= 0:
+        app.job_queue.run_daily(personal.daily_job, time=dtime(hour=SPEND_REMINDER_HOUR, tzinfo=TZINFO))
+    if BACKUP_HOUR >= 0:
+        app.job_queue.run_daily(backup_job, time=dtime(hour=BACKUP_HOUR, minute=30, tzinfo=TZINFO))
     if HEALTH_CHECK_SECONDS > 0:
         app.job_queue.run_repeating(alerts.health_job, interval=HEALTH_CHECK_SECONDS, first=30)
     if TG_SYNC_HOUR >= 0:
